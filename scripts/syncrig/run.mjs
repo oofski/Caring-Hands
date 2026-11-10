@@ -79,10 +79,12 @@ async function fleet(server, spec) {
   const kids = {};
   let nextId = 1;
   const pending = new Map();
-  for (const [name, version] of Object.entries(spec)) {
+  for (const [name, laptop] of Object.entries(spec)) {
+    // A version, or { app, skewMs } for a laptop whose clock is wrong.
+    const { app: version, skewMs = 0 } = typeof laptop === 'object' ? laptop : { app: laptop };
     await new Promise((resolve, reject) => {
       const k = fork(path.join(HERE, 'laptop.cjs'), [name, path.join(root, name), server.url, KEY], {
-        env: { ...process.env, RIG_SRC: appSrc(version) }, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+        env: { ...process.env, RIG_SRC: appSrc(version), RIG_CLOCK_SKEW_MS: String(skewMs) }, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
       });
       kids[name] = k;
       k.on('message', (m) => {
@@ -396,13 +398,133 @@ SCENARIOS.swap = async () => {
 };
 
 // ---------------------------------------------------------------------------
-const ORDER = ['baseline', 'compat', 'xraylaptop', 'catchup', 'catchup5', 'poison', 'orphans', 'orphansOld', 'echo', 'freeplan', 'swap'];
+// The Eugene clinic (Nov 2026): patients sent on from vitals who never reached
+// the dentist's or hygienist's screen, and finished visits that never reached
+// check-out — while the laptop that sent them still showed them as sent.
+// Two ways it happens, both checked here on the current worker and the one
+// clinics may still have:
+//   a laptop whose clock is wrong — its stamps beat later edits made elsewhere;
+//   a laptop that is behind — it changes one thing about a patient (the front
+//   desk's "They're here") and its stale copy of everything else wins.
+SCENARIOS.eugene = async ({ worker = WORKER, app = APP } = {}) => {
+  const tag = `eugene[${app} on ${worker}]`;
+  console.log(`\n# ${tag}`);
+  const server = await startServer({ workerPath: workerPath(worker) });
+  // The front desk's clock and the hygienist's run 20 minutes fast.
+  const f = await fleet(server, { desk: { app, skewMs: 20 * 60000 }, vitals: app, dentist: app, hyg: { app, skewMs: 20 * 60000 }, checkout: app });
+  const stations = ['desk', 'vitals', 'dentist', 'hyg', 'checkout'];
+  const everywhere = async (first, want, label) => {
+    const got = {};
+    for (const n of stations) got[n] = await f.call(n, 'record', { first });
+    const bad = stations.filter((n) => !want(got[n]));
+    record(tag, label, bad.length === 0, { detail: bad.length ? bad.map((n) => `${n} ${JSON.stringify(got[n])}`).join(' / ') : '' });
+    return got;
+  };
+  const listed = async (station, queue, first) => (await f.call(station, 'queues'))[queue].includes(first);
+  try {
+    await f.call('desk', 'makeClinic', { name: 'Eugene Fairgrounds' });
+    await f.syncAll(2);
+    for (const n of stations) await f.call(n, 'adoptClinic');
+
+    try {
+      // 1. The desk (clock fast) checks a patient in and confirms them; vitals
+      //    sends them to the dentist a few minutes later (real time).
+      await f.call('desk', 'checkin', { first: 'E01' });
+      await f.call('desk', 'arrive', { first: 'E01' });
+      await f.syncAll(2);
+      await f.call('vitals', 'vitalsRoute', { first: 'E01', route: 'dentist' });
+      await f.syncAll(3);
+      record(tag, 'clock: a patient sent to the dentist reaches the dentist\'s screen though the front desk\'s clock runs 20 min fast', await listed('dentist', 'dentist', 'E01'));
+      await everywhere('E01', (r) => r && r.status === 'triaged' && r.bp === 128 && r.signedOff, 'clock: ...and every laptop holds the vitals and "sent to the dentist"');
+    } catch (e) { record(tag, 'step ran: 1. The desk (clock fast) checks a patient in and confirms…', false, { detail: e.message }); }
+
+    try {
+      // 2. Check-out: the hygienist (clock fast) saves a cleaning, then the
+      //    patient goes to the dentist, who finishes the visit.
+      await f.call('desk', 'checkin', { first: 'E02', visit: 'cleaning' });
+      await f.syncAll(2);
+      await f.call('vitals', 'vitalsRoute', { first: 'E02', route: 'hygienist' });
+      await f.syncAll(2);
+      await f.call('hyg', 'cleaning', { first: 'E02' });
+      await f.call('hyg', 'route', { first: 'E02', route: 'dentist' });
+      await f.syncAll(2);
+      await f.call('dentist', 'finishVisit', { first: 'E02' });
+      await f.syncAll(3);
+      record(tag, 'clock: a visit the dentist finished reaches check-out though the hygienist\'s clock runs 20 min fast', await listed('checkout', 'checkout', 'E02'));
+      await everywhere('E02', (r) => r && r.status === 'completed' && r.cleaning && r.fillings === 1, 'clock: ...with the cleaning and the filling on every laptop');
+    } catch (e) { record(tag, 'step ran: 2. Check-out: the hygienist (clock fast) saves a cleaning…', false, { detail: e.message }); }
+
+    try {
+      // 3. The desk falls behind (wifi): vitals sends a patient on, and only
+      //    then does the desk — still showing them as waiting — press "They're
+      //    here". No clock is involved: vitals' and the dentist's are right.
+      await f.call('desk', 'checkin', { first: 'E03' });
+      await f.syncAll(2);
+      await f.call('vitals', 'vitalsRoute', { first: 'E03', route: 'dentist', bp: 131 });
+      for (const n of ['vitals', 'dentist', 'hyg', 'checkout']) await f.call(n, 'sync');
+      await f.call('desk', 'arrive', { first: 'E03' });   // the desk has not synced since
+      await f.syncAll(3);
+      record(tag, 'lag: a patient vitals sent on stays on the dentist\'s screen after a lagging front desk confirms them', await listed('dentist', 'dentist', 'E03'));
+      await everywhere('E03', (r) => r && r.status === 'triaged' && r.bp === 131 && r.arrived, 'lag: ...and every laptop holds both the vitals and the arrival');
+    } catch (e) { record(tag, 'step ran: 3. The desk falls behind (wifi): vitals sends a patient o…', false, { detail: e.message }); }
+
+    try {
+      // 4. The desk, behind again, starts the patient's vitals record with a
+      //    note, while vitals starts its own with the blood pressure: two
+      //    records for one patient. Neither the note nor the vitals is lost.
+      await f.call('desk', 'checkin', { first: 'E04' });
+      await f.syncAll(2);
+      await f.call('desk', 'note', { first: 'E04', text: 'Anxious about needles' });
+      await f.call('vitals', 'vitalsRoute', { first: 'E04', route: 'dentist', bp: 140 });
+      await f.call('vitals', 'note', { first: 'E04', text: 'Took aspirin today' });
+      await f.syncAll(4);
+      record(tag, 'lag: a patient both the desk and vitals started a record for reaches the dentist', await listed('dentist', 'dentist', 'E04'));
+      await everywhere('E04', (r) => r && r.status === 'triaged' && r.bp === 140 && r.notes.length === 2, 'lag: ...with the vitals and both stations\' notes on every laptop');
+    } catch (e) { record(tag, 'step ran: 4. The desk, behind again, starts the patients vitals re…', false, { detail: e.message }); }
+
+    // 5. Every laptop holds exactly the same thing for every patient.
+    const all = {};
+    for (const n of stations) all[n] = JSON.stringify(await Promise.all(['E01', 'E02', 'E03', 'E04'].map((first) => f.call(n, 'record', { first }))));
+    record(tag, 'every laptop ends up holding the same records', stations.every((n) => all[n] === all.desk), { detail: stations.filter((n) => all[n] !== all.desk).map((n) => `${n} differs: ${all[n]}`).join(' / ') });
+  } finally { await f.close(); await server.close(); }
+};
+SCENARIOS.eugeneOld = (o = {}) => SCENARIOS.eugene({ ...o, worker: 'worker-1.11.0' });
+
+// Part-way through the update: a laptop still on v1.14.0 has a fast clock, and
+// other v1.14.0 laptops have right ones. The fast clock must not leak, through
+// the updated laptops, onto records it never touched — or a correct v1.14.0
+// laptop's change to them would be stamped older and lost.
+SCENARIOS.eugeneMixed = async ({ worker = WORKER, app = APP } = {}) => {
+  const tag = `eugeneMixed[${app} + 11e6e37 on ${worker}]`;
+  console.log(`\n# ${tag}`);
+  const server = await startServer({ workerPath: workerPath(worker) });
+  const f = await fleet(server, { desk: app, fast14: { app: '11e6e37', skewMs: 20 * 60000 }, vitals: app, dentist14: '11e6e37', checkout: app });
+  const stations = ['desk', 'fast14', 'vitals', 'dentist14', 'checkout'];
+  try {
+    await f.call('desk', 'makeClinic', { name: 'Rollout Clinic' });
+    await f.syncAll(2);
+    for (const n of stations) await f.call(n, 'adoptClinic');
+    await f.call('fast14', 'checkin', { first: 'M00' });      // the fast laptop is busy with someone else
+    await f.syncAll(2);
+    await f.call('desk', 'checkin', { first: 'M01' });
+    await f.syncAll(2);
+    await f.call('vitals', 'vitalsRoute', { first: 'M01', route: 'dentist' });
+    await f.syncAll(2);
+    await f.call('dentist14', 'finishVisit', { first: 'M01' });
+    await f.syncAll(3);
+    record(tag, 'a visit a v1.14.0 dentist finished reaches check-out, though a v1.14.0 laptop elsewhere runs 20 min fast', (await f.call('checkout', 'queues')).checkout.includes('M01'));
+    const st = await Promise.all(stations.map(async (n) => (await f.call(n, 'status', { first: 'M01' })).status));
+    record(tag, '...and every laptop reads it completed', st.every((x) => x === 'completed'), { detail: st.join(',') });
+  } finally { await f.close(); await server.close(); }
+};
+
+const ORDER = ['baseline', 'compat', 'xraylaptop', 'catchup', 'catchup5', 'poison', 'orphans', 'orphansOld', 'echo', 'freeplan', 'swap', 'eugene', 'eugeneOld', 'eugeneMixed'];
 SCENARIOS.catchup5 = (o = {}) => SCENARIOS.catchup({ ...o, down: 5, up: 2, targetCycles: 3 });
 // With parents first, the v1.14 worker hands this catch-up out with no orphans
 // at all; the old one, which clinics run until they paste the new one, still
 // does — so the failed-page case is exercised there too.
 SCENARIOS.orphansOld = (o = {}) => SCENARIOS.orphans({ ...o, worker: 'worker-1.11.0' });
-const chosen = WANT.length ? WANT : (QUICK ? ['baseline', 'compat', 'xraylaptop', 'catchup', 'poison', 'orphans', 'orphansOld', 'echo', 'swap'] : ORDER);
+const chosen = WANT.length ? WANT : (QUICK ? ['baseline', 'compat', 'xraylaptop', 'catchup', 'poison', 'orphans', 'orphansOld', 'echo', 'swap', 'eugene', 'eugeneOld', 'eugeneMixed'] : ORDER);
 const started = Date.now();
 for (const s of chosen) {
   if (!SCENARIOS[s]) { console.error('unknown scenario ' + s); process.exit(2); }

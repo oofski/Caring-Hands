@@ -95,6 +95,12 @@ let echoMin = 0;
 function rotateEchoToken() { echoToken = crypto.randomUUID(); echoMin = 0; }
 
 let serverProto = 0;    // 0 not yet known, 1 older server, 2 lanes
+// v1.15.0: what the server's own /health says once it has answered the old way
+// — an old server, or a new one with its SYNC_V2 switch off — or null when that
+// is not known (three passing errors also fall back to the old way, and are no
+// reason to tell anyone the server is out of date).
+let serverOld = null;
+let lastBase = '';
 let protoRetryAt = 0;
 let v2Fails = 0;
 let pullBytes = PULL_BYTES_INIT;
@@ -548,8 +554,23 @@ function isV2(r, sent) {
 // probe with an ordinary empty page: believe it straight away, and ask again
 // in ten minutes (the clinic may paste the new server in at any time). Anything
 // else — an error from a new server — needs three in a row.
+const versionAtLeast = (v, want) => {
+  const a = String(v || '').split('.').map(Number), b = want.split('.').map(Number);
+  for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i]; }
+  return true;
+};
+function checkServerVersion(base) {
+  if (!base) return;
+  httpJson('GET', base + '/health', null)
+    .then((h) => { if (serverProto === 1 && h && h.ok) serverOld = { version: String(h.version || ''), switchedOff: versionAtLeast(h.version, '1.14.0') }; })
+    .catch(() => { /* not known: say nothing */ });
+}
 function noteV2Failure(body) {
-  if (body && body.ok === true && body.proto === undefined) { v2Fails = 0; serverProto = 1; protoRetryAt = Date.now() + PROTO_RETRY_MS; return; }
+  if (body && body.ok === true && body.proto === undefined) {
+    v2Fails = 0; serverProto = 1; protoRetryAt = Date.now() + PROTO_RETRY_MS;
+    checkServerVersion(lastBase);
+    return;
+  }
   v2Fails++;
   if (v2Fails >= 3) { v2Fails = 0; serverProto = 1; protoRetryAt = Date.now() + PROTO_RETRY_MS; }
 }
@@ -622,7 +643,7 @@ async function pullV2(base, key, ctx) {
       if (pages) throw new Error('The clinic cloud sent a page this laptop could not use. It will try again.');
       return 'legacy';
     }
-    serverProto = 2; v2Fails = 0;
+    serverProto = 2; v2Fails = 0; serverOld = null;
     pages++;
     if (r.reset === 'cursor_ahead' || (r.instance && knownInstance && r.instance !== knownInstance)) {
       newDatabase();
@@ -692,6 +713,7 @@ async function syncOnce(opts = {}) {
   if (running) return { ok: false, busy: true };
   running = true;
   const base = trimUrl(meta.url);
+  lastBase = base;
   const deviceId = db.ensureDeviceId();
   // Captured once. A reset while this cycle is in flight changes it, and then
   // nothing this cycle learned is saved over the reset.
@@ -758,6 +780,10 @@ function status() {
     running, ...lastResult, xraysTooBig,
     // v1.14.0
     protocol: serverProto === 2 ? 'lanes' : serverProto === 1 ? 'single' : 'unknown',
+    // v1.15.0: the clinic server answered the old way and its /health says why.
+    serverOutdated: serverProto === 1 && !!serverOld && !serverOld.switchedOff,
+    serverSwitchedOff: serverProto === 1 && !!serverOld && serverOld.switchedOff,
+    serverVersion: serverOld ? serverOld.version : null,
     reachable: Date.now() - lastPullOkAt < REACHABLE_MS,
     caughtUp: st ? !st.behind : null,
     imagesBehind: st ? st.imagesBehind || 0 : 0,
@@ -817,7 +843,7 @@ function applyConfig({ url, key, enabled, mode, online }) {
   // the new server anything already sent to the old one.)
   if (trimUrl(db.getSyncMeta().url) !== before) {
     newDatabase();
-    serverProto = 0; v2Fails = 0; protoRetryAt = 0;
+    serverProto = 0; v2Fails = 0; protoRetryAt = 0; serverOld = null;
   }
   restartTimer();
   return status();
@@ -869,7 +895,7 @@ function _tuning() {
 }
 function _resetTuning() {
   xrayBatchBytes = XRAY_BATCH_MAX; pullLimit = PULL_FIRST_LIMIT; clinicalMax = PULL_LIMIT;
-  pullBytes = PULL_BYTES_INIT; rateBps = 0; serverProto = 0; protoRetryAt = 0; v2Fails = 0;
+  pullBytes = PULL_BYTES_INIT; rateBps = 0; serverProto = 0; protoRetryAt = 0; v2Fails = 0; serverOld = null;
   serverMaxRows = PULL_LIMIT; serverRowsUntil = 0; clinicalCeiling = null; xrayCeiling = null; lastPull = null; lastPullOkAt = 0;
 }
 

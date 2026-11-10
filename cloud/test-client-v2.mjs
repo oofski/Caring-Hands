@@ -956,6 +956,230 @@ else {
 }
 
 // ===========================================================================
+// 30. The Eugene clinic (Nov 2026): an edit is never stamped older than the
+//     version it edits, whatever another laptop's clock says, and a record is
+//     merged field by field, so a lagging laptop's stale copy of one field
+//     cannot undo another laptop's change to it.
+// ===========================================================================
+{
+  const S = await startServer({ workerPath: CUR_WORKER });
+  await freshLaptop(S.url);
+  const stored = (uid) => { const r = S.DB._sqlite.prepare('SELECT updated_at, data FROM sync_rows WHERE uid = ?').get(uid); return r ? { at: r.updated_at, data: JSON.parse(r.data) } : null; };
+  const ahead = (min) => new Date(Date.now() + min * 60000).toISOString();
+  const ev = uuid(), pu = uuid();
+  // The front desk's laptop runs an hour fast: it checked this patient in.
+  const deskAt = ahead(60) + '@fastdesk';
+  await peer(S, [{ ...eventRow(ev, 'Eugene Fairgrounds'), updated_at: deskAt }, patientRow(ev, pu, 'Fast1', 'checked_in', deskAt)], 'fastdesk');
+  await sync(); await sync();
+  // Vitals, here, a few minutes later by the real clock, sends them on.
+  raw.prepare("UPDATE patients SET status = 'triaged', updated_at = ? WHERE uid = ?").run(new Date().toISOString(), pu);
+  await sync(); await sync();
+  const s1 = stored(pu);
+  check(s1 && s1.data.status === 'triaged' && s1.at > deskAt,
+    'clock: a change made after seeing a record stamped by a laptop whose clock runs an hour fast still reaches the cloud (it used to be stamped older and dropped)', s1 ? `${s1.data.status} ${s1.at}` : 'no row');
+  // A front desk that is behind (it never received the change) confirms the
+  // patient's arrival. Its record carries its stale "checked in", stamped as
+  // when it last changed; only the arrival is new.
+  const lagAt = ahead(120) + '@lagdesk';
+  const oldFs = {};
+  for (const k of ['language', 'first_name', 'last_name', 'dob', 'gender', 'phone', 'email', 'demographics', 'medical_history', 'dental_history', 'status', 'created_at']) oldFs[k] = deskAt;
+  const stale = patientRow(ev, pu, 'Fast1', 'checked_in', lagAt);
+  stale.data = { ...stale.data, arrived_at: ahead(119), arrived_by_name: 'Desk', _fs: oldFs };
+  await peer(S, [stale], 'lagdesk');
+  await sync(); await sync(); await sync();
+  const here = raw.prepare('SELECT status, arrived_at FROM patients WHERE uid = ?').get(pu);
+  const s2 = stored(pu);
+  check(here.status === 'triaged' && !!here.arrived_at, 'merge: a lagging laptop\'s stale "checked in" does not undo "sent on" here, and its arrival is kept', JSON.stringify(here));
+  check(s2 && s2.data.status === 'triaged' && !!s2.data.arrived_at, 'merge: ...and the merged record goes back to the cloud, so every laptop gets both changes', s2 ? JSON.stringify({ status: s2.data.status, arrived: s2.data.arrived_at }) : 'no row');
+  const quiet = db.collectSyncRows(1000).rows.length;
+  check(quiet === 0, 'merge: ...and then nothing more is sent (no back-and-forth)', `${quiet} row(s) still to send`);
+  // A record from a laptop still on an older version (no field stamps) is
+  // applied whole when it is newer, exactly as before.
+  const oldApp = patientRow(ev, pu, 'Fast1', 'dismissed', ahead(180) + '@oldapp');
+  await peer(S, [oldApp], 'oldapp');
+  await sync(); await sync();
+  check(raw.prepare('SELECT status FROM patients WHERE uid = ?').get(pu).status === 'dismissed', 'merge: a newer record from a laptop on an older version is applied whole, as before');
+  await S.close();
+}
+
+// ===========================================================================
+// 31. v1.15.0, after review: field merges and stamps that must not go wrong.
+// ===========================================================================
+if (typeof db.applyRemoteRows === 'function') {
+  const S = await startServer({ workerPath: CUR_WORKER });
+  await freshLaptop(S.url);
+  const stored = (uid) => { const r = S.DB._sqlite.prepare('SELECT updated_at, deleted, data FROM sync_rows WHERE uid = ?').get(uid); return r ? { at: r.updated_at, deleted: r.deleted, data: JSON.parse(r.data || '{}') } : null; };
+  const at = (min) => new Date(Date.now() + min * 60000).toISOString();
+  const idOf = (uid) => raw.prepare('SELECT id FROM patients WHERE uid = ?').get(uid).id;
+  const hasFieldState = () => !!raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_fields'").get();
+  const ev = uuid();
+  await peer(S, [eventRow(ev, 'Review Clinic')], 'peerA');
+  await sync(); await sync();
+  db.setActiveEvent(admin, raw.prepare('SELECT id FROM events WHERE uid = ?').get(ev).id);
+  const TRIAGE0 = { complaint: null, flags: '[]', checklist: '{}', teeth: '[]', teeth_notes: '{}', notes: null, xray_count: 0, xray_station: null, assigned_to: null, status: 'waiting', triage_signature: null, triage_signer_name: null, triaged_at: null, bp_systolic: null, bp_diastolic: null, heart_rate: null, vitals_at: null, blood_thinner: 0, blood_thinner_detail: null, route: null, routed_at: null, emt_review: '{}', emt_signed_off: 0, bp_rechecks: '[]', triaged_by_name: null, vitals_by_name: null, routed_by_name: null, station_notes: '[]' };
+  const zeroFs = (data) => Object.fromEntries(Object.entries(data).filter(([, v]) => v == null || v === '' || v === 0 || v === '[]' || v === '{}').map(([k]) => [k, '0']));
+
+  // a. An online sign-up has no vitals record. Vitals starts one with the blood
+  //    pressure; the desk, mid-sync, starts its own (a note). The desk's empty
+  //    fields must not beat the blood pressure.
+  const pa = uuid();
+  await peer(S, [patientRow(ev, pa, 'DupeVitals', 'checked_in')], 'peerA');
+  await sync(); await sync();
+  db.addStationNote(admin, idOf(pa), 'From the desk');
+  const vit = { ...TRIAGE0, status: 'ready', bp_systolic: 182, bp_diastolic: 104, heart_rate: 88, vitals_at: at(-1), route: 'dentist', routed_at: at(-1), emt_signed_off: 1, vitals_by_name: 'EMT', routed_by_name: 'EMT' };
+  const tvUid = uuid();
+  db.applyRemoteRows([{ entity: 'triage', uid: tvUid, event_uid: null, patient_uid: pa, deleted: 0, updated_at: at(-1) + '@vitalsA', data: { ...vit, _fs: zeroFs(vit) } }]);
+  const ta = raw.prepare('SELECT bp_systolic, emt_signed_off, route, status, station_notes FROM triage WHERE patient_id = ?').get(idOf(pa));
+  check(ta.bp_systolic === 182 && ta.emt_signed_off === 1 && ta.route === 'dentist' && ta.status === 'ready' && /From the desk/.test(ta.station_notes || ''),
+    'review: two vitals records for one patient — the one with the blood pressure wins over this laptop\'s unsent empty one, and the desk\'s note is kept', JSON.stringify(ta));
+  await sync(); await sync();
+  const sa = stored(tvUid);
+  check(sa && sa.data.bp_systolic === 182 && /From the desk/.test(sa.data.station_notes || ''), 'review: ...and the cloud ends up with both', sa ? JSON.stringify({ bp: sa.data.bp_systolic, notes: sa.data.station_notes }) : 'none');
+
+  // b. Routed to both: the hygienist saves a cleaning here (unsent) as the
+  //    dentist's chart arrives from another laptop. Neither is lost.
+  const pb = uuid();
+  await peer(S, [patientRow(ev, pb, 'DupeChart', 'in_treatment')], 'peerA');
+  await sync(); await sync();
+  db.saveTreatment(admin, idOf(pb), { cleaning: { prophy: true }, provider_name: 'Hyg' }, false);
+  const chart = { fillings: '[{"tooth":"3"},{"tooth":"14"}]', extractions: '[{"tooth":"1"}]', cleaning: '{}', anesthetic: '[{"drug":"Lidocaine"}]', other_procedures: null, clinical_notes: 'Pt tolerated well', provider_name: 'Dr Rivera', provider_signature: null, locked: 0, addenda: '[]', completed_at: null, completed_by_name: null };
+  const tbUid = uuid();
+  db.applyRemoteRows([{ entity: 'treatment', uid: tbUid, event_uid: null, patient_uid: pb, deleted: 0, updated_at: at(-1) + '@dentistA', data: { ...chart, _fs: zeroFs(chart) } }]);
+  const tb = raw.prepare('SELECT fillings, cleaning, clinical_notes FROM treatments WHERE patient_id = ?').get(idOf(pb));
+  check(/14/.test(tb.fillings || '') && /prophy/.test(tb.cleaning || '') && tb.clinical_notes === 'Pt tolerated well',
+    'review: a hygienist\'s unsent cleaning and a dentist\'s chart from another laptop both survive', JSON.stringify(tb));
+
+  // c. Records held from before v1.15.0 (no field state): their first change
+  //    after the update stamps only the fields it changed.
+  const pc = uuid();
+  await peer(S, [patientRow(ev, pc, 'Held', 'triaged')], 'peerA');
+  await sync(); await sync();
+  if (hasFieldState()) raw.prepare("DELETE FROM sync_fields WHERE uid = ?").run(pc);       // as held by v1.14
+  await sync();                                                       // settled, as it is
+  raw.prepare('UPDATE patients SET arrived_at = ?, arrived_by_name = ? WHERE uid = ?').run(new Date().toISOString(), 'Desk', pc);
+  await sync(); await sync();
+  const sc = stored(pc);
+  check(!!(sc && sc.data._fs && typeof sc.data._fs.status === 'string' && sc.data._fs.status < sc.at),
+    'review: a record held from before the update, changed once after it, carries the older stamp of every field it did not change', sc ? JSON.stringify({ at: sc.at, fs: sc.data._fs }) : 'none');
+
+  // d. A laptop put back on v1.14 for a while (which keeps no field state), then
+  //    forward again: what v1.14 received is not taken for this laptop's edits.
+  const v14 = path.join(REPO, 'scripts/syncrig/.versions/11e6e37');
+  if (fs.existsSync(path.join(REPO, '.git'))) {
+    fs.mkdirSync(v14, { recursive: true });
+    for (const f of ['db.js', 'cloud.js']) if (!fs.existsSync(path.join(v14, f))) fs.writeFileSync(path.join(v14, f), execFileSync('git', ['show', `11e6e37:src/main/${f}`], { cwd: REPO }));
+    const pd = uuid();
+    const tOld = new Date(Date.now() - 10 * 60000).toISOString();
+    await peer(S, [patientRow(ev, pd, 'Downgraded', 'triaged', new Date(Date.now() - 20 * 60000).toISOString() + '@peerA')], 'peerA');
+    await sync(); await sync();
+    try { raw.close(); } catch (_e) { /* closed */ }
+    db.close();
+    const old = require(path.join(v14, 'db.js'));
+    old.init(dataDir);
+    old.applyRemoteRows([patientRow(ev, pd, 'Downgraded', 'in_treatment', tOld + '@peerB')]);
+    old.close();
+    db.init(dataDir);
+    raw = new Database(path.join(dataDir, 'caring-hands.db'));
+    const fin = patientRow(ev, pd, 'Downgraded', 'completed', new Date().toISOString() + '@peerC');
+    fin.data = { ...fin.data, _fs: { status: new Date(Date.now() - 5 * 60000).toISOString() + '@peerC' } };
+    db.applyRemoteRows([fin]);
+    const sd = raw.prepare('SELECT status FROM patients WHERE uid = ?').get(pd).status;
+    check(sd === 'completed', 'review: after a spell on v1.14, a newer change from another laptop is not undone by what v1.14 received', sd);
+  }
+
+  // e. A deletion made elsewhere wins over this laptop's own newer, unsent
+  //    change — the cloud would never take that change anyway — but a newer
+  //    copy that came from another laptop through the cloud (a restore) stays.
+  const pe = uuid(), pf = uuid();
+  await peer(S, [patientRow(ev, pe, 'DeletedThere', 'triaged'), patientRow(ev, pf, 'RestoredThere', 'triaged', at(6) + '@restorer')], 'peerA');
+  await sync(); await sync();
+  raw.prepare("UPDATE patients SET status = 'in_treatment', updated_at = ? WHERE uid = ?").run(at(9), pe);
+  db.applyRemoteRows([{ entity: 'patient', uid: pe, event_uid: ev, deleted: 1, updated_at: at(3) + '@deleter', data: {} },
+    { entity: 'patient', uid: pf, event_uid: ev, deleted: 1, updated_at: at(5) + '@deleter', data: {} }]);
+  const keptE = !!raw.prepare('SELECT 1 FROM patients WHERE uid = ?').get(pe), keptF = !!raw.prepare('SELECT 1 FROM patients WHERE uid = ?').get(pf);
+  check(!keptE && keptF, 'review: a deletion wins over this laptop\'s own unsent change; a newer copy restored elsewhere stays', JSON.stringify({ ownEditKept: keptE, restoredKept: keptF }));
+
+  // f. Marked a no-show on one laptop while the desk confirms them on another:
+  //    they are here.
+  const ph = uuid();
+  await peer(S, [patientRow(ev, ph, 'NoShowHere', 'checked_in')], 'peerA');
+  await sync(); await sync();
+  raw.prepare("UPDATE patients SET status = 'no_show', demographics = ?, updated_at = ? WHERE uid = ?").run(JSON.stringify({ no_show_at: new Date().toISOString(), no_show_by_name: 'Reg' }), new Date().toISOString(), ph);
+  await sync(); await sync();
+  const deskRow = patientRow(ev, ph, 'NoShowHere', 'checked_in', at(10) + '@desk');
+  const oldFs2 = {};
+  for (const k of ['language', 'first_name', 'last_name', 'dob', 'gender', 'phone', 'email', 'demographics', 'medical_history', 'dental_history', 'status', 'created_at']) oldFs2[k] = '2026-01-01T00:00:00.000Z@desk';
+  deskRow.data = { ...deskRow.data, arrived_at: at(10), arrived_by_name: 'Desk', _fs: oldFs2 };
+  db.applyRemoteRows([deskRow]);
+  const hh = raw.prepare('SELECT status, arrived_at, demographics FROM patients WHERE uid = ?').get(ph);
+  check(hh.status === 'checked_in' && !!hh.arrived_at && !/no_show_at/.test(hh.demographics || ''),
+    'review: a no-show and "They\'re here" at the same moment on two laptops leave the patient here, not an impossible "no-show who is here"', JSON.stringify(hh));
+
+  // g. A laptop whose clock is a year fast moves on only the records it
+  //    touched — not every other record, not every other laptop.
+  const pi = uuid(), pj = uuid();
+  const yearOn = new Date(Date.now() + 365 * 86400000).toISOString() + '@fastlaptop';
+  await peer(S, [patientRow(ev, pi, 'Touched', 'checked_in', yearOn), patientRow(ev, pj, 'Untouched', 'checked_in')], 'peerA');
+  await sync(); await sync();
+  raw.prepare("UPDATE patients SET status = 'triaged', updated_at = ? WHERE uid = ?").run(new Date().toISOString(), pj);
+  raw.prepare("UPDATE patients SET status = 'triaged', updated_at = ? WHERE uid = ?").run(new Date().toISOString(), pi);
+  await sync(); await sync();
+  const sj = stored(pj), si = stored(pi);
+  const thisYear = String(new Date().getUTCFullYear());
+  check(sj && sj.at.startsWith(thisYear) && sj.data.status === 'triaged' && si && si.at > yearOn && si.data.status === 'triaged',
+    'review: a change to a record a fast-clock laptop touched is stamped past it; a change to any other record keeps the real time', JSON.stringify({ untouched: sj && sj.at, touched: si && si.at }));
+
+  // h. Deleting a record that fast laptop touched deletes it in the cloud too.
+  db.deletePatient(admin, idOf(pi));
+  await sync(); await sync();
+  const sdel = stored(pi);
+  check(sdel && sdel.deleted === 1, 'review: deleting a record a fast-clock laptop touched reaches the cloud (the deletion used to be stamped older and refused)', sdel ? `deleted=${sdel.deleted} at ${sdel.at}` : 'none');
+
+  // i. "Set active" after a choice made on a laptop whose clock runs an hour fast.
+  const ev2 = uuid();
+  const fastPick = at(60) + '@fastlaptop';
+  await peer(S, [{ ...eventRow(ev2, 'Picked Fast'), updated_at: fastPick, data: { ...eventRow(ev2, 'Picked Fast').data, selected_at: fastPick, active: 1 } }], 'fastlaptop');
+  await sync(); await sync();
+  const evId1 = raw.prepare('SELECT id FROM events WHERE uid = ?').get(ev).id;
+  db.setActiveEvent(admin, evId1);
+  await sync(); await sync();
+  const activeNow = Number(db.getSetting('active_event_id'));
+  const pick = stored(ev);
+  check(activeNow === evId1 && pick && String(pick.data.selected_at) > fastPick,
+    'review: a clinic chosen here after one chosen on a fast-clock laptop is the clinic — here and, through the cloud, on every laptop', JSON.stringify({ active: activeNow, wanted: evId1, picked: pick && pick.data.selected_at, fastPick }));
+
+  // k. Restoring a record that a laptop with a fast clock deleted: the restore
+  //    is stamped past the deletion, so the cloud takes it back.
+  const pr = uuid();
+  await peer(S, [patientRow(ev, pr, 'Restored', 'triaged')], 'peerA');
+  await sync(); await sync();
+  const bundle = db.exportClinicBundle(raw.prepare('SELECT id FROM events WHERE uid = ?').get(ev).id);
+  await peer(S, [{ entity: 'patient', uid: pr, event_uid: ev, patient_uid: null, deleted: 1, updated_at: new Date(Date.now() + 365 * 86400000).toISOString() + '@fastlaptop', data: {} }], 'fastlaptop');
+  await sync(); await sync();
+  const goneHere = !raw.prepare('SELECT 1 FROM patients WHERE uid = ?').get(pr);
+  db.importClinicBundle(admin, bundle);
+  await sync(); await sync();
+  const sr = stored(pr);
+  check(goneHere && sr && sr.deleted === 0 && sr.data.first_name === 'Restored',
+    'review: restoring a record a fast-clock laptop deleted brings it back in the cloud (the restore used to be stamped older and refused)', JSON.stringify({ goneHere, deleted: sr && sr.deleted, at: sr && sr.at }));
+  await S.close();
+
+  // j. The "clinic server out of date" warning: only for an old server, a
+  //    different one for the SYNC_V2 switch, none for passing errors.
+  const settle = async () => { for (let i = 0; i < 40 && (cloud.status().protocol === 'unknown' || (cloud.status().protocol === 'single' && cloud.status().serverVersion == null)); i++) { await sleep(50); await idle(); } };
+  const O = await startServer({ workerPath: OLD_WORKER });
+  await freshLaptop(O.url); await sync(); await sync(); await settle();
+  const so = cloud.status();
+  await O.close();
+  const K = await startServer({ workerPath: CUR_WORKER, vars: { SYNC_V2: 'off' } });
+  await freshLaptop(K.url); await sync(); await sync(); await settle();
+  const sk = cloud.status();
+  await K.close();
+  check(so.serverOutdated === true && so.serverVersion === '1.11.0' && !so.serverSwitchedOff, 'review: the old server is reported out of date, with its version', JSON.stringify({ outdated: so.serverOutdated, version: so.serverVersion }));
+  check(sk.serverSwitchedOff === true && !sk.serverOutdated, 'review: a new server with SYNC_V2 off is reported as switched off, not out of date', JSON.stringify({ off: sk.serverSwitchedOff, outdated: sk.serverOutdated }));
+}
+
+// ===========================================================================
 // 15. The Finish / Delete guard, in the real ipc.js (Electron stood in for).
 // ===========================================================================
 if (!fs.existsSync(path.join(SRC, 'ipc.js'))) {

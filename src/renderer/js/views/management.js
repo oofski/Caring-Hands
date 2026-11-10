@@ -75,6 +75,15 @@ export function renderManagement(ctx) {
           ? el('span', { class: st.orphansWarn ? 'pill pill--warning' : 'pill pill--neutral', title: 'Records that arrived before the patient they belong to. They are applied as soon as the patient arrives.' },
             [`Waiting for their patient: ${st.orphans}`])
           : null,
+        // v1.15.0: on the old clinic server a laptop can occasionally miss a
+        // change for good (it is what the v1.14 server fixed).
+        st.online && st.serverOutdated
+          ? el('span', { class: 'pill pill--warning', title: `The clinic cloud is running an old server${st.serverVersion ? ` (v${st.serverVersion})` : ''}. On it a laptop can now and then miss a change another laptop made. Paste the new cloud/worker.js into Cloudflare — see Admin → Cloud.` },
+            ['Clinic server out of date'])
+          : st.online && st.serverSwitchedOff
+            ? el('span', { class: 'pill pill--warning', title: 'The clinic server has its new way of syncing switched off (its SYNC_V2 setting). See Admin → Cloud.' },
+              ['New sync switched off on the server'])
+            : null,
         st.rowsRefused
           ? el('span', { class: 'pill pill--warning', title: 'Too large for the clinic cloud to store. They stay on this laptop, and are tried again if they are edited.' },
             [`Refused by the cloud: ${st.rowsRefused}`])

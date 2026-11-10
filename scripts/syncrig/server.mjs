@@ -18,13 +18,14 @@ import { makeD1 } from '../../cloud/d1-sqlite.mjs';
 export const KEY = 'rig-clinic-key';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function startServer({ workerPath, port = 0, d1 = {} } = {}) {
+export async function startServer({ workerPath, port = 0, d1 = {}, vars = {} } = {}) {
   // A query string gives every server its own module instance, so two workers
   // (old and new) can run side by side in one process.
   const load = async (p) => (await import(pathToFileURL(p).href + '?rig=' + Math.random().toString(36).slice(2))).default;
   let worker = await load(workerPath);
   const DB = makeD1(d1);
-  const env = { DB, CLINIC_KEY: KEY };
+  // vars: the worker's Settings → Variables (e.g. SYNC_V2: 'off', the kill switch).
+  const env = { DB, CLINIC_KEY: KEY, ...vars };
   const opts = { upBps: 0, downBps: 0, links: {}, failPulls: 0, failPullsFor: null, failPullsAfter: 0 };
   const log = [];
 

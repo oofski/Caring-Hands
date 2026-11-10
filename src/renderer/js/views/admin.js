@@ -1119,7 +1119,21 @@ export function renderAdmin(ctx, params = {}) {
         ]),
         syncNowBtn,
       ]),
-    ]));
+      // v1.15.0: say so when the clinic cloud is still the old server. On it a
+      // laptop can now and then miss a change for good, and every speed-up of
+      // v1.14 is off.
+      st.online && st.serverOutdated
+        ? el('div', { class: 'banner banner--alert', style: 'margin:var(--space-3) 0 0; display:block' }, [
+          el('strong', {}, ['The clinic server is out of date.']),
+          ` It is running an old server${st.serverVersion ? ` (v${st.serverVersion})` : ''}. On it, a laptop can now and then miss a change another laptop made — a patient sent from vitals who never reaches the dentist. Paste the new cloud/worker.js into the Cloudflare dashboard (Workers & Pages → your worker → Edit code → select all, paste, Deploy), at a quiet time.`,
+        ])
+        : st.online && st.serverSwitchedOff
+          ? el('div', { class: 'banner banner--alert', style: 'margin:var(--space-3) 0 0; display:block' }, [
+            el('strong', {}, ['The clinic server has its new way of syncing switched off.']),
+            ' Its SYNC_V2 setting is "off", so every laptop syncs the old, slower way. When whatever it was switched off for is sorted out, remove that setting in the Cloudflare dashboard (Workers & Pages → your worker → Settings → Variables) and Deploy.',
+          ])
+          : null,
+    ].filter(Boolean)));
 
     /* --- The main switch --- */
     const onlineToggle = el('input', {

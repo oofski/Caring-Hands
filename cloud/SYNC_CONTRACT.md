@@ -1,22 +1,60 @@
-# Caring Hands — Cloud Sync Contract (v1.14.0)
+# Caring Hands — Cloud Sync Contract (app v1.15.0, worker v1.14.0)
 
 The Cloudflare Worker + D1 is a **shared queue brain**. Each clinic station runs the
-Electron app and syncs the active event's patient-flow rows through the Worker so the
-queue moves through live across devices. Offline-first: sync is OFF by default; the app
-works locally and re-syncs when reconnected.
+Electron app and syncs the clinic's rows through the Worker so the queue moves through
+live across devices. Offline-first: every install ships online, connected to the
+clinic's built-in cloud; each laptop works alone when it cannot reach it and catches up
+when it can (Admin → Cloud → "This clinic is online" switches one laptop to run offline).
 
 ## Identity & conflict model
 - Every syncable row carries a stable **`uid`** (UUID v4) — the cloud identity. Local
   SQLite integer PKs stay for local foreign keys; the cloud keys everything by `uid`.
 - Foreign keys travel as **parent uids**: `patient.event_uid`, and
   `triage/treatment/consent/xray.patient_uid`.
-- Conflict resolution = **Last-Write-Wins by `updated_at`** (ISO-8601 UTC string). The
-  Worker only overwrites a stored row when the incoming `updated_at` is `>=` the stored one.
+- **Stamps.** `updated_at` is `"<ISO-8601 UTC>@<device id>"`, unique and totally
+  ordered by string comparison. Since v1.15.0 every change is stamped **past the
+  version of the record it replaces** (`stampAfter`) — a deletion past the version it
+  deletes, a "Set active" past every earlier choice — whatever the laptop's clock says.
+  (Before, a laptop whose clock ran behind another's stamped its edit older than the
+  version it edited; the Worker kept the old version and only that laptop showed the
+  change — the Eugene clinic, Nov 2026.) Only that one record is moved past: a wrong
+  clock does not spread to other records or laptops.
+- **Records: newest wins, row by row, at the Worker.** The Worker overwrites a stored
+  row only when the incoming `updated_at` is strictly newer (`>`), and a stored
+  deletion only with a newer deletion or an explicit `undelete`.
+- **Fields: newest wins, field by field, on the laptops (v1.15.0).** Every entity but
+  `xray` carries `data._fs`: the stamp of each field's (or field group's) last change,
+  listing only those stamped earlier than the row itself. A laptop receiving a record
+  with `_fs` merges it into its own copy field by field, keeping the newer stamp of
+  each; add-only lists (`triage.station_notes`, `treatment.addenda`) keep both sides'
+  entries. When the merge differs from what it received, the laptop stamps the merged
+  record anew and sends it back: the Worker gets both changes at once, and every other
+  laptop on its next sync. A record without `_fs` (an older app; the online sign-up
+  form) is applied whole, newer row wins, as before. Groups that change together:
+  patient `status`+`dismissed_*`, `arrived_*`; triage signature+signer, `triaged_at`+
+  name; treatment provider name+signature; user/staff `salt`+`hash`; consent signer,
+  relationship, signature, time. A patient merged into "no-show" and "confirmed here"
+  at once is here (`checked_in`). The Worker stores `_fs` inside `data` like any other
+  field and needs no change.
+- **What a laptop knows of each field** lives in `sync_fields` (per record: a short hash
+  and a stamp per group, the version's stamp and content signature). It is filled for
+  every record as it is sent or received, and — for records held from before v1.15.0 or
+  changed by an older version of the app the laptop was put back on — the first time
+  the record is seen settled. A record made here and never sent stamps its empty fields
+  `"0"`, below any real value (two laptops can each start the same patient's vitals
+  record; the empty one must not win). A record held from before, changed since, with
+  no field state, is sent whole, as before.
+- **Deletions.** The Worker never lets a deletion be undone except by an `undelete`
+  (a restore). So a laptop receiving a deletion applies it even when its own copy is
+  newer because of its own unsent change; it keeps its copy only when restoring the
+  record itself, or when its newer copy came from another laptop through the Worker.
 - Accountability names are **denormalized** into `data` (e.g. `vitals_by_name`) so other
-  devices display "who did what" without syncing user accounts.
+  devices display "who did what" by name.
 
 ## Entities (sync `entity` values)
-`event`, `patient`, `triage`, `treatment`, `consent`, `xray`. (Users/auth are NOT synced.)
+`event`, `staffdir`, `user`, `report`, `patient`, `triage`, `treatment`, `consent`,
+`xray`. Staff accounts (`user`) and the standing staff list (`staffdir`) travel with
+their salt and scrypt hash — never the password — so a login works on every laptop.
 
 ## Row envelope (used by both push and pull)
 ```json

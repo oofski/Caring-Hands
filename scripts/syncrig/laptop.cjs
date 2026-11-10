@@ -20,6 +20,21 @@ if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(String(url || ''))) {
   process.exit(2);
 }
 
+// A laptop whose clock is wrong (RIG_CLOCK_SKEW_MS, + ahead / - behind): every
+// clock reading in this process, the app's included, is off by that much.
+// Volunteer laptops at a fairground are: a wrong time zone with the time set by
+// hand, no time sync for weeks.
+const SKEW = Number(process.env.RIG_CLOCK_SKEW_MS || 0);
+if (SKEW) {
+  const RealDate = Date;
+  const realNow = RealDate.now.bind(RealDate);
+  class SkewedDate extends RealDate {
+    constructor(...a) { if (a.length) super(...a); else super(realNow() + SKEW); }
+    static now() { return realNow() + SKEW; }
+  }
+  global.Date = SkewedDate;
+}
+
 const SRC = process.env.RIG_SRC || path.resolve(__dirname, '../../src/main');
 const db = require(path.join(SRC, 'db.js'));
 
@@ -88,6 +103,70 @@ const commands = {
       out.push(first);
     }
     return { created: out.length };
+  },
+
+  // --- One patient at a time, station by station (the Eugene scenario) ---
+  // Checked in at the desk, consents signed, no vitals yet.
+  async checkin({ first, visit = 'filling' }) {
+    const p = db.createPatient(admin, {
+      first_name: first, last_name: 'Rig', dob: '1980-01-01', demographics: { city: 'Eugene' }, medical_history: {},
+      dental_history: { reason: 'Pain', visit_type: visit }, consents: SIGNED,
+    });
+    return { id: p.id };
+  },
+  // The front desk's "They're here — ready to go".
+  async arrive({ first, route = 'dentist' }) {
+    db.confirmArrival(admin, byFirst(first).id, { route });
+    return { ok: true };
+  },
+  // The vitals station: vitals, then "Sign off & send to …".
+  async vitalsRoute({ first, route = 'dentist', bp = 128 }) {
+    const p = byFirst(first);
+    db.saveVitals(admin, p.id, { bp_systolic: bp, bp_diastolic: 80, heart_rate: 72 });
+    db.routePatient(admin, p.id, route);
+    return { ok: true };
+  },
+  async route({ first, route }) { db.routePatient(admin, byFirst(first).id, route); return { ok: true }; },
+  async note({ first, text }) { db.addStationNote(admin, byFirst(first).id, text); return { ok: true }; },
+  // The hygienist's "Save cleaning" (progress, not complete).
+  async cleaning({ first }) {
+    db.saveTreatment(admin, byFirst(first).id, { cleaning: { prophy: true }, provider_name: 'Hyg Rig' }, false);
+    return { ok: true };
+  },
+  // The Dentist screen's "Mark visit complete": it saves the chart as this
+  // laptop holds it (a hygienist's cleaning included), plus a filling.
+  async finishVisit({ first }) {
+    const p = byFirst(first);
+    const t = db.getPatient(p.id).treatment || {};
+    db.saveTreatment(admin, p.id, {
+      fillings: [...(t.fillings || []), { tooth: '3', surfaces: ['O'] }], extractions: t.extractions || [], cleaning: t.cleaning || {},
+      anesthetic: t.anesthetic || [], other_procedures: t.other_procedures || null, clinical_notes: t.clinical_notes || null,
+      provider_name: 'Dr Rig', provider_signature: t.provider_signature || null,
+    }, 'complete');
+    return { ok: true };
+  },
+  // Who each station's screen lists, by the screens' own rules
+  // (provider.js, hygienist.js, checkout.js).
+  async queues() {
+    const pts = db.listPatients({ eventId: 'all' }).map((p) => db.getPatient(p.id));
+    const route = (p) => (p.triage ? p.triage.route : null);
+    const ready = pts.filter((p) => ['triaged', 'in_treatment'].includes(p.status));
+    return {
+      dentist: ready.filter((p) => ['dentist', 'both', null, undefined].includes(route(p))).map((p) => p.first_name).sort(),
+      hygienist: ready.filter((p) => ['hygienist', 'both'].includes(route(p))).map((p) => p.first_name).sort(),
+      checkout: pts.filter((p) => p.status === 'completed').map((p) => p.first_name).sort(),
+    };
+  },
+  // A patient's record as this laptop holds it, for convergence checks.
+  async record({ first }) {
+    const p = byFirst(first);
+    if (!p) return null;
+    const f = db.getPatient(p.id);
+    const t = f.triage || {};
+    return { status: f.status, arrived: !!f.arrived_at, route: t.route || null, bp: t.bp_systolic == null ? null : t.bp_systolic,
+      signedOff: !!t.emt_signed_off, notes: (t.station_notes || []).map((n) => n.note).sort(),
+      cleaning: !!(f.treatment && f.treatment.cleaning && Object.keys(f.treatment.cleaning).length),
+      fillings: f.treatment ? (f.treatment.fillings || []).length : 0 };
   },
 
   async addXrays({ first, count = 1, bytes = 300 * 1024 }) {

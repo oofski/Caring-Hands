@@ -17,6 +17,14 @@ const DB_PATH = db.init(tmp);
 // A second handle on the same file, for the handful of checks that have to
 // forge history (back-date a visit) or read a column the API does not expose.
 const rawDb = () => new (require('better-sqlite3'))(DB_PATH);
+// A stamp another laptop would write `ms` from now. Since v1.15.0 every laptop's
+// stamps run ahead of every stamp it has seen (a hybrid logical clock), and
+// earlier checks here feed in records stamped in 2099 — so "later" is later
+// than this laptop's clock, not the wall's.
+const stampAhead = (ms) => {
+  const seen = Date.parse(String(db.getSetting('cloud_last_stamp') || '').split('@')[0]);
+  return new Date(Math.max(Date.now(), Number.isFinite(seen) ? seen : 0) + ms).toISOString();
+};
 
 // ---- jsdom env ----
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost/', pretendToBeVisual: true });
@@ -1669,14 +1677,20 @@ async function main() {
     db.deleteEvent(currentUser, ev2.id, { force: true });
     log(tombUids().has(dpUid), 'v1.6.3: force-deleting an event clears its patients from the cloud too');
 
-    // A stale deletion must not wipe a newer local edit.
+    // v1.15.0: a deletion from another station wins over this laptop's own
+    // newer, unsent edit. The cloud never lets a deletion be undone except by
+    // a restore, so that edit could never reach anyone; keeping it (v1.6.3)
+    // left this laptop alone holding a record the others had deleted — a
+    // deleted clinic it went on filing patients into, which every other
+    // laptop then dropped. A newer copy that came from another laptop through
+    // the cloud (a restore made there) is kept: client suite section 31.
     const keep = db.createPatient(currentUser, { first_name: 'Keep', last_name: 'Me', demographics: {}, medical_history: {}, dental_history: {}, consents: SIGNED });
     db.collectSyncRows(800);
     const keepUid = db.exportClinicBundle(evT.id).patients.find((p) => p.id === keep.id).uid;
     db.updatePatient(currentUser, keep.id, { first_name: 'Keep', last_name: 'Me', phone: '5035551234' });
     const stale = db.applyRemoteRows([{ entity: 'patient', uid: keepUid, deleted: 1, updated_at: '2000-01-01T00:00:00.000Z@old', data: {} }]);
-    log(stale.deleted === 0 && !!db.listPatients({ eventId: evT.id }).find((p) => p.id === keep.id),
-      'v1.6.3: an old deletion does not wipe a newer local edit');
+    log(stale.deleted === 1 && !db.listPatients({ eventId: evT.id }).find((p) => p.id === keep.id),
+      'v1.15.0: a deletion from another station wins over this laptop\'s own unsent edit (the cloud would never take the edit)');
   }
 
   // ---- v1.6.4: every patient list A–Z; treatment notes name their clinician ----
@@ -1981,7 +1995,7 @@ async function main() {
     const evUid = hx.prepare('SELECT uid FROM events WHERE id = ?').get(evX.id).uid;
     const pxUid = hx.prepare('SELECT uid FROM patients WHERE id = ?').get(px.id).uid;
     const stillHere = (table, id) => !!hx.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(id);
-    const later = new Date(Date.now() + 60000).toISOString();
+    const later = stampAhead(60000);
 
     // Another station deleted the whole clinic. The event tombstone alone cannot
     // be applied while this station still holds the patients — that used to be
@@ -2138,7 +2152,7 @@ async function main() {
 
     // A laptop that built its own row for the same person must adopt ours rather
     // than colliding on the unique username for ever.
-    const later7 = new Date(Date.now() + 120000).toISOString();
+    const later7 = stampAhead(120000);
     const adopt = db.applyRemoteRows([{
       entity: 'staffdir', uid: 'remote-uid-achen', updated_at: later7,
       data: { username: 'achen', full_name: 'Amara Chen-Okafor', role: 'doctor', salt: 's', hash: 'h',
@@ -2306,7 +2320,7 @@ async function main() {
       gender: 'female', demographics: {}, medical_history: {}, dental_history: {}, consents: SG });
     db.collectSyncRows();
     const h = rawDb(); const spUid = h.prepare('SELECT uid FROM patients WHERE id=?').get(sp.id).uid; h.close();
-    const later = new Date(Date.now() + 60000).toISOString();
+    const later = stampAhead(60000);
     const applied = db.applyRemoteRows([{ entity: 'triage', uid: 'old-build-triage', patient_uid: spUid, updated_at: later,
       data: { complaint: 'Toothache', notes: 'from an older laptop', status: 'ready',
         bp_systolic: '128', bp_diastolic: '82', heart_rate: '76', vitals_at: later, route: 'dentist', routed_at: later } }]);
@@ -2386,7 +2400,7 @@ async function main() {
     db.collectSyncRows();
     const h4 = rawDb(); const evRUid = h4.prepare('SELECT uid FROM events WHERE id=?').get(evR.id).uid; h4.close();
     const rr = db.applyRemoteRows([{ entity: 'report', uid: 'other-station-report', event_uid: evRUid,
-      updated_at: new Date(Date.now() + 120000).toISOString(),
+      updated_at: stampAhead(120000),
       data: { summary: JSON.stringify({ patients_seen: 9, visits_completed: 9 }), patients_seen: 9,
         finished_at: later, finished_by_name: 'Other Station', created_at: later } }]);
     log(rr.applied === 1 && db.listEventReports().filter((r) => r.event_id === evR.id).length === 1,
@@ -4495,7 +4509,39 @@ async function main() {
       'v1.14.0: the Management cloud card shows what is still arriving, still sending, waiting and refused', ct.slice(0, 200));
     log(/Desk <i>2<\/i>: 5 x-ray\(s\) still to send/.test(ct) && !(card && card.querySelector('i')),
       'v1.14.0: ...and names the other station still sending, as text');
+    log(!/Clinic server out of date/.test(ct), 'v1.15.0: on the new clinic server, no "out of date" warning');
     mg.remove();
+
+    // g. v1.15.0: the clinic cloud is still the old server — say so, where an
+    //    administrator looks.
+    const stOld = (await window.api.cloudStatus()).data;
+    window.api.cloudStatus = async () => ({ ok: true, data: { ...stOld, caughtUp: true, imagesBehind: 0, protocol: 'single', serverOutdated: true, serverVersion: '1.11.0' } });
+    const mg2 = renderManagement({ navigate: () => {}, toast: () => {}, store: storeG }, {});
+    document.body.append(mg2);
+    for (let i = 0; i < 10; i++) await tick();
+    const card2 = Array.from(mg2.querySelectorAll('.card')).find((c) => /Cloud connection/.test(c.textContent));
+    log(!!card2 && /Clinic server out of date/.test(card2.textContent), 'v1.15.0: the Management cloud card says when the clinic server is out of date');
+    mg2.remove();
+    const cv = renderAdmin({ navigate: () => {}, toast: () => {}, store: storeG }, { section: 'cloud' });
+    document.body.append(cv);
+    for (let i = 0; i < 12; i++) await tick();
+    log(/The clinic server is out of date/.test(cv.textContent) && /Paste the new cloud\/worker\.js/.test(cv.textContent),
+      'v1.15.0: ...and Admin → Cloud says so, and what to paste', cv.textContent.slice(0, 120));
+    cv.remove();
+    // The kill switch is not an out-of-date server; three passing errors are neither.
+    window.api.cloudStatus = async () => ({ ok: true, data: { ...stOld, caughtUp: true, imagesBehind: 0, protocol: 'single', serverSwitchedOff: true, serverVersion: '1.14.0' } });
+    const cv2 = renderAdmin({ navigate: () => {}, toast: () => {}, store: storeG }, { section: 'cloud' });
+    document.body.append(cv2);
+    for (let i = 0; i < 12; i++) await tick();
+    log(/new way of syncing switched off/.test(cv2.textContent) && /SYNC_V2/.test(cv2.textContent) && !/out of date/.test(cv2.textContent),
+      'v1.15.0: with the server\'s SYNC_V2 switch off, Admin → Cloud says that — not "out of date"');
+    cv2.remove();
+    window.api.cloudStatus = async () => ({ ok: true, data: { ...stOld, caughtUp: true, imagesBehind: 0, protocol: 'single' } });
+    const mg3 = renderManagement({ navigate: () => {}, toast: () => {}, store: storeG }, {});
+    document.body.append(mg3);
+    for (let i = 0; i < 10; i++) await tick();
+    log(!/out of date|switched off/.test(mg3.textContent), 'v1.15.0: falling back after passing errors shows no server warning');
+    mg3.remove();
 
     Object.assign(window.api, { eventPreflight: saved.p, eventFinish: saved.f, eventPurge: saved.u, exportClinic: saved.x, cloudStatus: saved.c });
     document.querySelectorAll('.modal-overlay').forEach((m) => m.remove());

@@ -25,6 +25,8 @@ function init(userDataDir) {
   const dbPath = path.join(dir, 'caring-hands.db');
 
   db = new Database(dbPath);
+  // The stamp clock belongs to the database: read afresh from the one opened.
+  _lastStamp = null;
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
 
@@ -252,6 +254,9 @@ function migrate() {
   // Rows a restore is deliberately bringing back from the dead. Consumed once,
   // when the row is next pushed, so the cloud lets it past a sticky deletion.
   db.exec('CREATE TABLE IF NOT EXISTS undeletes (uid TEXT PRIMARY KEY, created_at TEXT NOT NULL)');
+  // v1.15.0: the stamp of the deletion a restore undoes, so its re-send is
+  // stamped past it (the cloud takes a revival only when it is newer).
+  addColumn('undeletes', 'at', 'TEXT');
   db.exec(`CREATE TABLE IF NOT EXISTS tombstones (
     uid TEXT PRIMARY KEY, entity TEXT NOT NULL, event_uid TEXT,
     updated_at TEXT NOT NULL, synced_rev TEXT, created_at TEXT NOT NULL)`);
@@ -295,6 +300,27 @@ function migrate() {
     db.exec(`CREATE INDEX IF NOT EXISTS idx_sync_${t}_uid ON ${t}(uid)`);
   }
   migrateXraySigCache();
+  // v1.15.0: what each synced record looked like, field by field, at the
+  // version this laptop last sent or received (see FIELD_MERGE): a short hash
+  // and a stamp per field group, the version's stamp (at) and its content
+  // signature (sg). Small.
+  db.exec(`CREATE TABLE IF NOT EXISTS sync_fields (
+    tbl TEXT NOT NULL, uid TEXT NOT NULL, fh TEXT NOT NULL, fs TEXT NOT NULL,
+    PRIMARY KEY (tbl, uid))`);
+  addColumn('sync_fields', 'at', 'TEXT');
+  addColumn('sync_fields', 'sg', 'TEXT');
+  // Records deleted since (a finished clinic) leave nothing behind.
+  for (const t of Object.values(ENTITY_TABLE)) {
+    db.prepare(`DELETE FROM sync_fields WHERE tbl = ? AND uid NOT IN (SELECT uid FROM ${t} WHERE uid IS NOT NULL)`).run(t);
+  }
+  // A stamp clock saved while this laptop's clock was far ahead (since put
+  // right) would keep every stamp ahead for as long: it is let go. Each change
+  // is stamped past the version it replaces (stampAfter), so nothing relies on
+  // it to stay in order.
+  {
+    const saved = Date.parse(String(getSetting('cloud_last_stamp') || '').split('@')[0]);
+    if (Number.isFinite(saved) && saved > Date.now() + 60 * 60 * 1000) setSetting('cloud_last_stamp', '');
+  }
   // v1.14.0: rows waiting for their parent, one table row each. They used to be
   // ONE settings value, rewritten whole — images included — after every page:
   // 63 s of frozen screen catching up 250 x-rays on the old protocol, and past
@@ -1093,7 +1119,12 @@ function setActiveEvent(actor, id) {
   // stamp (monotonic time + device id). The event with the greatest selected_at
   // that is still turned on is the active event on EVERY laptop — so "Set active"
   // now propagates through cloud sync instead of staying local to this computer.
-  db.prepare('UPDATE events SET selected_at = ? WHERE id = ?').run(stampNow(), id);
+  // Past every clinic's last "Set active", so the newest choice wins whatever
+  // the clock of the laptop that made an earlier one said (v1.15.0).
+  // (Past every clinic record's own stamp too: a clinic finished elsewhere
+  // has its choice cleared, but its record was stamped after that choice.)
+  const last = db.prepare("SELECT MAX(selected_at) AS pick, MAX(updated_at) AS rec FROM events").get() || {};
+  db.prepare('UPDATE events SET selected_at = ? WHERE id = ?').run(stampAfter(maxStamp(last.pick, last.rec)), id);
   persistStamp();
   // A deliberate choice ends the "nothing is selected" state a finish left behind.
   setSetting('active_event_cleared_at', '');
@@ -1174,6 +1205,15 @@ function deleteEvent(actor, id, { force } = {}) {
 // be switched on" quietly moved every station onto a PREVIOUS clinic — and the
 // next walk-in was filed there. With no deliberately-selected clinic left, it is
 // safer to have none: check-in then says so plainly instead of misfiling.
+// The newest "Set active" this laptop knows of. A clinic finished here clears
+// everything chosen up to it; a later choice, made anywhere, is stamped past it
+// (setEventActive), so it counts whatever any laptop's clock says. (v1.15.0:
+// it was this laptop's clock, so a clinic chosen on a laptop whose clock ran
+// fast still counted after the finish.)
+function pickHorizon() {
+  const r = db.prepare("SELECT MAX(selected_at) AS m FROM events WHERE selected_at IS NOT NULL AND selected_at != ''").get();
+  return (r && r.m) || stampNow();
+}
 function resolveActiveEvent({ strict = false } = {}) {
   // When a clinic is finished we record WHEN. Older clinics that are still
   // switched on carry an older selected_at, so without this the app quietly fell
@@ -1409,7 +1449,7 @@ function recordTombstone(uid, entity, eventUid) {
   db.prepare(
     `INSERT INTO tombstones (uid, entity, event_uid, updated_at, synced_rev, created_at)
      VALUES (?,?,?,?,NULL,?) ON CONFLICT(uid) DO UPDATE SET synced_rev = NULL, updated_at = excluded.updated_at`
-  ).run(uid, entity, eventUid || null, stampNow(), now());
+  ).run(uid, entity, eventUid || null, stampToDelete(entity, uid), now());
 }
 
 function tombstonePatient(id) {
@@ -1423,11 +1463,11 @@ function tombstonePatient(id) {
   );
   for (const [table, entity] of [['triage', 'triage'], ['treatments', 'treatment'], ['consents', 'consent'], ['xrays', 'xray']]) {
     for (const c of db.prepare(`SELECT uid FROM ${table} WHERE patient_id = ?`).all(id)) {
-      if (c.uid) tomb.run(c.uid, entity, evUid, stampNow(), now());
+      if (c.uid) tomb.run(c.uid, entity, evUid, stampToDelete(entity, c.uid), now());
     }
   }
   const fresh = db.prepare('SELECT uid FROM patients WHERE id = ?').get(id);
-  if (fresh && fresh.uid) tomb.run(fresh.uid, 'patient', evUid, stampNow(), now());
+  if (fresh && fresh.uid) tomb.run(fresh.uid, 'patient', evUid, stampToDelete('patient', fresh.uid), now());
 }
 
 function deletePatient(actor, id) {
@@ -2592,11 +2632,12 @@ function importClinicBundle(actor, bundle) {
     const chunk = 400;
     for (let i = 0; i < uids.length; i += chunk) {
       const part = uids.slice(i, i + chunk);
+      const deletedAt = new Map(db.prepare(`SELECT uid, updated_at FROM tombstones WHERE uid IN (${part.map(() => '?').join(',')})`).all(...part).map((r) => [r.uid, r.updated_at]));
       db.prepare(`DELETE FROM tombstones WHERE uid IN (${part.map(() => '?').join(',')})`).run(...part);
       // The cloud treats a deletion as sticky, so a restored row has to say
       // explicitly that it is a deliberate revival or it will be refused.
-      db.prepare(`INSERT INTO undeletes (uid, created_at) VALUES ${part.map(() => '(?,?)').join(',')}
-                  ON CONFLICT(uid) DO NOTHING`).run(...part.flatMap((u) => [u, now()]));
+      db.prepare(`INSERT INTO undeletes (uid, created_at, at) VALUES ${part.map(() => '(?,?,?)').join(',')}
+                  ON CONFLICT(uid) DO UPDATE SET at = COALESCE(excluded.at, undeletes.at)`).run(...part.flatMap((u) => [u, now(), deletedAt.get(u) || null]));
     }
   }
   audit(actor, 'import', 'event', eventId, `${counts.patients} restored, ${counts.updated} updated`);
@@ -3133,10 +3174,10 @@ function purgeEventPatients(actor, eventId) {
     for (const p of patients) {
       for (const [table, entity] of CHILDREN) {
         for (const c of db.prepare(`SELECT uid FROM ${table} WHERE patient_id = ?`).all(p.id)) {
-          if (c.uid) tomb.run(c.uid, entity, ev.uid || null, stampNow(), now());
+          if (c.uid) tomb.run(c.uid, entity, ev.uid || null, stampToDelete(entity, c.uid), now());
         }
       }
-      if (p.uid) tomb.run(p.uid, 'patient', ev.uid || null, stampNow(), now());
+      if (p.uid) tomb.run(p.uid, 'patient', ev.uid || null, stampToDelete('patient', p.uid), now());
       db.prepare('DELETE FROM patients WHERE id = ?').run(p.id);
     }
     // A purged patient's rows may also be parked in the orphan buffer waiting for
@@ -3152,8 +3193,9 @@ function purgeEventPatients(actor, eventId) {
   // active meant the first new walk-in made the event look live again, which hid
   // the kept report and restarted the count from one.
   db.prepare('UPDATE events SET active = 0 WHERE id = ?').run(evId);
+  const horizon = pickHorizon();
   db.prepare("UPDATE events SET selected_at = NULL WHERE id = ?").run(evId);
-  setSetting('active_event_cleared_at', stampNow());
+  setSetting('active_event_cleared_at', horizon);
   persistStamp();
   resolveActiveEvent({ strict: true });
   audit(actor, 'purge', 'event', evId, `${patients.length} patient record(s) removed`);
@@ -3180,6 +3222,7 @@ function finishEvent(actor, eventId) {
   const summary = captureEventSummary(actor, evId);
   const purged = purgeEventPatients(actor, evId);
   db.prepare('UPDATE events SET active = 0 WHERE id = ?').run(evId);
+  const horizon = pickHorizon();
   db.prepare("UPDATE events SET selected_at = NULL WHERE id = ?").run(evId);
   // A finished clinic stops taking sign-ups — anyone registering after this
   // point would land in a clinic nobody is watching. This is safe where the
@@ -3187,7 +3230,7 @@ function finishEvent(actor, eventId) {
   // flag and took live clinics down with it. This is one deliberate act on one
   // named clinic, and an admin can reopen the link in a single click.
   db.prepare('UPDATE events SET prereg_open = 0 WHERE id = ?').run(evId);
-  setSetting('active_event_cleared_at', stampNow());
+  setSetting('active_event_cleared_at', horizon);
   persistStamp();
   resolveActiveEvent({ strict: true });
   audit(actor, 'finish', 'event', evId, `${purged.removed} record(s) purged; report kept; pre-registration closed`);
@@ -3249,6 +3292,184 @@ const NAME_SOURCE = {
   vitals_by_name: 'vitals_by', routed_by_name: 'routed_by', completed_by_name: 'completed_by',
 };
 
+// v1.15.0 — FIELD-LEVEL MERGING. A record travels whole, so a laptop that had
+// not yet received someone else's change, and then changed a DIFFERENT field
+// of the same record, sent its stale copy of every other field with a newer
+// stamp — and it won everywhere. The front desk pressing "They're here" on a
+// patient the vitals station had already sent on put them back to "checked
+// in": they never reached the dentist. Each field (or group of fields that
+// must change together) now carries the stamp of its own last change, inside
+// the record as `_fs`, and a laptop receiving a record keeps, field by field,
+// whichever is newer. When that differs from what it received, it sends the
+// merged record back, so the cloud, and every laptop once it next syncs, ends
+// up with both changes. The cloud stores `_fs` with the record and needs no
+// change; laptops on an older version ignore it, and a record without `_fs`
+// is applied whole, as before.
+// X-rays are left out: one writer, and hashing every image twice is not free.
+const FIELD_MERGE = new Set(['event', 'staffdir', 'user', 'report', 'patient', 'triage', 'treatment', 'consent']);
+// Fields that only make sense together change together.
+const FIELD_GROUPS = {
+  patient: [['status', 'dismissed_at', 'dismissed_by_name'], ['arrived_at', 'arrived_by_name']],
+  triage: [['triage_signature', 'triage_signer_name'], ['triaged_at', 'triaged_by_name']],
+  treatment: [['provider_name', 'provider_signature']],
+  user: [['salt', 'hash']],
+  staffdir: [['salt', 'hash']],
+  consent: [['signer_name', 'relationship', 'signature_png', 'signed_at']],
+};
+// Lists that are only ever added to: both sides' entries are kept.
+const UNION_FIELDS = { triage: new Set(['station_notes']), treatment: new Set(['addenda']) };
+const _fieldGroups = {};
+function fieldGroups(entity) {
+  if (_fieldGroups[entity]) return _fieldGroups[entity];
+  const cols = SYNC_COLS[entity];
+  const groupOf = new Map();
+  for (const g of (FIELD_GROUPS[entity] || [])) for (const c of g) groupOf.set(c, g);
+  const out = [], seen = new Set();
+  for (const c of cols) {
+    if (seen.has(c)) continue;
+    const g = (groupOf.get(c) || [c]).filter((x) => cols.includes(x));
+    g.forEach((x) => seen.add(x));
+    out.push({ key: g[0], cols: g });
+  }
+  return (_fieldGroups[entity] = out);
+}
+const valueOf = (v) => (v === undefined ? null : v);
+function groupHashes(entity, data) {
+  const out = {};
+  for (const g of fieldGroups(entity)) {
+    out[g.key] = crypto.createHash('sha256').update(JSON.stringify(g.cols.map((c) => valueOf(data[c])))).digest('hex').slice(0, 16);
+  }
+  return out;
+}
+// A record made here and never sent: its empty fields were not anyone's
+// decision, so they are stamped below every real one. (Two laptops can each
+// start the same patient's vitals record before either has the other's; the
+// one with the blood pressure in it must not lose to the empty one.)
+const EMPTY_STAMP = '0';
+const isEmptyValue = (v) => v == null || v === '' || v === 0 || v === '0' || v === '[]' || v === '{}';
+// ...and so were the values a record starts with (a vitals record is made
+// 'waiting' by whichever station touches the patient first).
+const START_VALUES = { triage: { status: 'waiting' } };
+const isStartValue = (entity, col, v) => isEmptyValue(v) || (START_VALUES[entity] && START_VALUES[entity][col] === v);
+const maxStamp = (a, b) => (String(a || '') > String(b || '') ? String(a || '') : String(b || ''));
+function getFieldState(table, uid) {
+  const r = db.prepare('SELECT fh, fs, at, sg FROM sync_fields WHERE tbl = ? AND uid = ?').get(table, uid);
+  return r ? { fh: safeJson(r.fh, {}) || {}, fs: safeJson(r.fs, {}) || {}, at: r.at || '', sg: r.sg || '' } : null;
+}
+// fs is kept compact: only the groups stamped differently from the version.
+function setFieldState(table, uid, fh, fs, at, sg) {
+  db.prepare(`INSERT INTO sync_fields (tbl, uid, fh, fs, at, sg) VALUES (?, ?, ?, ?, ?, ?)
+              ON CONFLICT(tbl, uid) DO UPDATE SET fh = excluded.fh, fs = excluded.fs, at = excluded.at, sg = excluded.sg`)
+    .run(table, uid, JSON.stringify(fh), JSON.stringify(compactFs(fs, at)), String(at || ''), sg || '');
+}
+function moveFieldState(table, fromUid, toUid) {
+  if (!fromUid || fromUid === toUid) return;
+  db.prepare('DELETE FROM sync_fields WHERE tbl = ? AND uid = ?').run(table, toUid);
+  db.prepare('UPDATE sync_fields SET uid = ? WHERE tbl = ? AND uid = ?').run(toUid, table, fromUid);
+}
+// On the wire only the fields stamped differently from the record itself.
+function compactFs(fs, rowStamp) {
+  const out = {};
+  for (const [k, v] of Object.entries(fs || {})) if (v !== String(rowStamp || '')) out[k] = v;
+  return out;
+}
+function expandFs(entity, fs, rowStamp) {
+  const out = {};
+  for (const g of fieldGroups(entity)) out[g.key] = fs && typeof fs[g.key] === 'string' ? fs[g.key] : String(rowStamp || '');
+  return out;
+}
+// What this laptop knows about a record's fields, group by group: the stamp of
+// the value it holds, or null for a value changed here and not yet stamped;
+// and `base`, the stamp of the version it holds (a new stamp goes past it).
+//   s — the content signature of the row as it stands
+function fieldStamps(entity, table, row, data, s) {
+  const st = getFieldState(table, row.uid);
+  const rowAt = String(row.updated_at || '');
+  const fs = {};
+  const groups = fieldGroups(entity);
+  if (st && st.sg === s) {
+    // Exactly the version the state describes.
+    for (const g of groups) fs[g.key] = st.fs[g.key] || st.at;
+    return { fs, base: st.at };
+  }
+  if (st && s !== row.synced_rev) {
+    // Changed here since: the groups that differ are this laptop's edits.
+    const h = groupHashes(entity, data);
+    for (const g of groups) fs[g.key] = st.fh[g.key] === h[g.key] ? (st.fs[g.key] || st.at) : null;
+    return { fs, base: st.at };
+  }
+  if (!st && row.content_rev == null && row.synced_rev == null) {
+    // Made here, never stamped or sent: what is empty was nobody's decision.
+    for (const g of groups) fs[g.key] = g.cols.every((c) => isStartValue(entity, c, data[c])) ? EMPTY_STAMP : null;
+    return { fs, base: '' };
+  }
+  if (s === row.synced_rev || s === row.content_rev) {
+    // As last sent or received — or as an older version of the app (which keeps
+    // no field state) stamped or received it: one stamp for every field.
+    for (const g of groups) fs[g.key] = rowAt;
+    return { fs, base: rowAt };
+  }
+  // Changed since, with nothing to tell which fields: the whole record, as
+  // before field stamps.
+  for (const g of groups) fs[g.key] = null;
+  return { fs, base: rowAt };
+}
+// Both sides' entries of an add-only list, oldest first, each once. When the
+// incoming list already holds every local entry it is kept exactly as it came.
+const entryKey = (e) => JSON.stringify([e.at || '', e.note || '', e.by_name || '', e.station || '']);
+function unionList(local, incoming) {
+  const lo = (safeJson(local, []) || []).filter((e) => e && typeof e === 'object');
+  const inc = (safeJson(incoming, []) || []).filter((e) => e && typeof e === 'object');
+  const have = new Set(inc.map(entryKey));
+  if (lo.every((e) => have.has(entryKey(e)))) return valueOf(incoming);
+  const seen = new Set(), out = [];
+  for (const e of [...lo, ...inc]) {
+    const k = entryKey(e);
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(e);
+  }
+  out.sort((x, y) => String(x.at || '').localeCompare(String(y.at || '')));
+  return JSON.stringify(out);
+}
+const sameValue = (a, b) => JSON.stringify(valueOf(a)) === JSON.stringify(valueOf(b));
+// Merge an incoming record into the local one, field by field. Returns the
+// merged values and stamps, whether they are exactly what came in, and the
+// stamp a re-send must go past.
+function mergeFields(entity, table, localRow, incoming, inFs, inAt) {
+  const localData = buildData(entity, localRow);
+  const known = fieldStamps(entity, table, localRow, localData, sig(localData));
+  // A change made here and not yet stamped is stamped now, past the version it
+  // was made on.
+  let pending = null;
+  const pendingStamp = () => (pending || (pending = stampAfter(maxStamp(known.base, localRow.updated_at))));
+  const data = {}, fs = {};
+  const unions = UNION_FIELDS[entity];
+  for (const g of fieldGroups(entity)) {
+    const mine = known.fs[g.key] == null ? pendingStamp() : known.fs[g.key];
+    if (unions && unions.has(g.key)) {
+      data[g.key] = unionList(localData[g.key], incoming[g.key]);
+      fs[g.key] = maxStamp(mine, inFs[g.key]);
+      continue;
+    }
+    const takeIn = inFs[g.key] > mine;
+    for (const c of g.cols) data[c] = takeIn ? valueOf(incoming[c]) : valueOf(localData[c]);
+    fs[g.key] = takeIn ? inFs[g.key] : mine;
+  }
+  // Two stations at once: one marks a pre-registration a no-show while the
+  // front desk confirms the patient is here. They are here.
+  if (entity === 'patient' && data.status === NO_SHOW && data.arrived_at) {
+    const demo = safeJson(data.demographics, {}) || {};
+    delete demo.no_show_at; delete demo.no_show_by_name;
+    data.status = 'checked_in';
+    data.demographics = JSON.stringify(demo);
+    const past = stampAfter(maxStamp(maxStamp(known.base, localRow.updated_at), inAt));
+    fs.status = past; fs.demographics = past;
+  }
+  const equalsIncoming = SYNC_COLS[entity].every((c) => sameValue(data[c], incoming[c]));
+  const changedHere = !SYNC_COLS[entity].every((c) => sameValue(data[c], localData[c]));
+  return { data, fs, equalsIncoming, changedHere, base: maxStamp(known.base, inAt) };
+}
+
 function nameOfId(uid) { if (!uid) return null; const u = db.prepare('SELECT full_name FROM users WHERE id = ?').get(uid); return u ? u.full_name : null; }
 // A globally-unique, totally-ordered revision stamp: a strictly-increasing
 // per-device ISO time, PERSISTED across restarts (so a wall-clock rewind can't
@@ -3269,6 +3490,28 @@ function stampNow() {
   return monotonicIso() + '@' + (getSetting('cloud_device_id') || '0');
 }
 function persistStamp() { if (_lastStamp) setSetting('cloud_last_stamp', _lastStamp); }
+// v1.15.0: a stamp just past `base`, or the clock's own next stamp if that is
+// later. Every change is stamped past the version it replaces. Before, a laptop
+// whose clock ran behind another's — or edited a record a laptop with a fast
+// clock had just touched — stamped its change OLDER than the version it was
+// changing: the cloud kept the old version, the other laptops ignored the
+// change, and only this laptop showed it (the Eugene clinic, Nov 2026: patients
+// sent on from vitals who never reached the dentist). Only the one record is
+// moved past: a laptop's wrong clock does not spread to anything else.
+function stampAfter(base) {
+  const s = stampNow();
+  const t = Date.parse(String(base || '').split('@')[0]);
+  if (!base || !Number.isFinite(t) || s > String(base)) return s;
+  return new Date(t + 1).toISOString() + '@' + (getSetting('cloud_device_id') || '0');
+}
+// The stamp a record's deletion must go past: the version this laptop holds.
+function stampToDelete(entity, uid) {
+  const table = ENTITY_TABLE[entity];
+  if (!table || !uid) return stampNow();
+  const st = FIELD_MERGE.has(entity) ? getFieldState(table, uid) : null;
+  const row = db.prepare(`SELECT updated_at FROM ${table} WHERE uid = ?`).get(uid);
+  return stampAfter(maxStamp(st && st.at, row && row.updated_at));
+}
 function sig(obj) { return crypto.createHash('sha256').update(JSON.stringify(obj)).digest('hex'); }
 function uidOf(table, id) { if (!id) return null; const r = db.prepare(`SELECT uid FROM ${table} WHERE id = ?`).get(id); return r ? r.uid : null; }
 function localIdByUid(table, uid) { if (!uid) return null; const r = db.prepare(`SELECT id FROM ${table} WHERE uid = ?`).get(uid); return r ? r.id : null; }
@@ -3388,6 +3631,12 @@ function collectSyncRows(max = 400, opts = {}) {
     // 200 films; LENGTH counts characters, which means reading every one).
     const xraySize = isXray ? db.prepare('SELECT octet_length(image_png) AS size FROM xrays WHERE id = ?') : null;
     const keepSig = cacheOn ? db.prepare('INSERT INTO xray_sig (id, sig) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET sig = excluded.sig') : null;
+    // v1.15.0: records already settled (as sent or received) whose field state
+    // is missing or out of date — held from before this version, or changed by
+    // an older version of the app the laptop was put back on — get it now, so
+    // their next change stamps only the fields it changed (see fieldStamps).
+    const fieldSg = FIELD_MERGE.has(entity) ? new Map(db.prepare('SELECT uid, sg FROM sync_fields WHERE tbl = ?').all(table).map((r) => [r.uid, r.sg])) : null;
+    const settle = [];
     for (const item of source) {
       if (rows.length >= max) { truncated = true; break; }
       const size = isXray ? (((xraySize.get(item.id) || {}).size) || 0) : 0;
@@ -3405,7 +3654,10 @@ function collectSyncRows(max = 400, opts = {}) {
       const data = buildData(entity, row);
       let s = cacheOn ? item.sig : null;
       if (!s) { s = sig(data); if (cacheOn) keepSig.run(row.id, s); }
-      if (s === row.synced_rev && !(resend && resend.has(row.id))) continue; // clean
+      if (s === row.synced_rev && !(resend && resend.has(row.id))) { // clean
+        if (fieldSg && fieldSg.get(row.uid) !== s) settle.push([row.uid, groupHashes(entity, data), row.updated_at, s]);
+        continue;
+      }
       // The clinic cloud refused this exact content (too large to store). It is
       // tried again as soon as it changes, and not before: sending it again
       // unchanged can only be refused again, and used to hold up the rows
@@ -3413,18 +3665,34 @@ function collectSyncRows(max = 400, opts = {}) {
       if (refused[`${table}:${row.uid}`] === s) continue;
       // Stamp updated_at only when the content is different from what it was
       // last stamped for (content_rev), keeping timestamps stable across retries.
+      // v1.15.0: what is known of each field, and the version this one replaces.
+      const known = FIELD_MERGE.has(entity) ? fieldStamps(entity, table, row, data, s) : null;
       let updatedAt = row.updated_at;
+      let stamped = false;
       if (row.content_rev !== s || !updatedAt) {
-        if (row.content_rev == null && updatedAt && !String(updatedAt).includes('@')) {
+        stamped = true;
+        // (A restored record: past the deletion it undoes, too.)
+        const undone = db.prepare('SELECT at FROM undeletes WHERE uid = ?').get(row.uid);
+        if (row.content_rev == null && updatedAt && !String(updatedAt).includes('@') && !(known && known.base) && !(undone && undone.at)) {
           // First sync of a pre-existing row: KEEP its real edit time (fair LWW)
           // but append the device id so the stamp is still globally unique and
           // totally ordered (no page-boundary ties across devices).
           updatedAt = String(updatedAt) + '@' + (getSetting('cloud_device_id') || '0');
-          db.prepare(`UPDATE ${table} SET updated_at = ?, content_rev = ? WHERE id = ?`).run(updatedAt, s, row.id);
         } else {
-          updatedAt = stampNow();
-          db.prepare(`UPDATE ${table} SET updated_at = ?, content_rev = ? WHERE id = ?`).run(updatedAt, s, row.id);
+          // Past the version this change was made on, whatever this laptop's
+          // clock says (see stampAfter).
+          updatedAt = stampAfter(maxStamp(maxStamp(known && known.base, row.updated_at), undone && undone.at));
         }
+        db.prepare(`UPDATE ${table} SET updated_at = ?, content_rev = ? WHERE id = ?`).run(updatedAt, s, row.id);
+      }
+      // v1.15.0: each field's own stamp (see FIELD_MERGE). Fields changed here
+      // since the last stamp take this one; the rest keep theirs.
+      let fsWire = null;
+      if (known) {
+        const fs = {};
+        for (const g of fieldGroups(entity)) fs[g.key] = known.fs[g.key] == null ? updatedAt : known.fs[g.key];
+        if (stamped) setFieldState(table, row.uid, groupHashes(entity, data), fs, updatedAt, s);
+        fsWire = compactFs(fs, updatedAt);
       }
       const reviving = !!db.prepare('SELECT 1 FROM undeletes WHERE uid = ?').get(row.uid);
       rows.push({
@@ -3434,11 +3702,12 @@ function collectSyncRows(max = 400, opts = {}) {
         // has event_id NULL -> event_uid NULL (no parent, never deferred on apply).
         event_uid: (entity === 'patient' || entity === 'user' || entity === 'report') ? uidOf('events', row.event_id) : null,
         patient_uid: (entity !== 'event' && entity !== 'staffdir' && entity !== 'patient' && entity !== 'user' && entity !== 'report') ? uidOf('patients', row.patient_id) : null,
-        deleted: 0, updated_at: updatedAt, data,
+        deleted: 0, updated_at: updatedAt, data: fsWire ? { ...data, _fs: fsWire } : data,
       });
       mark.push({ table, id: row.id, sig: s, undelete: reviving ? row.uid : null });
       if (entity === 'xray') { xrayCount++; xrayBytes += String(row.image_png || '').length; }
     }
+    if (settle.length) db.transaction(() => { for (const [uid, fh, at, sg] of settle) setFieldState(table, uid, fh, {}, at, sg); })();
   }
   // Deletions travel too. A tombstone carries a uid and nothing else, so a
   // purge reaches every other station and the cloud instead of being quietly
@@ -3503,10 +3772,22 @@ function applyRemoteRows(remoteRows) {
     // here too. Children cascade via the schema's ON DELETE CASCADE.
     if (env.deleted) {
       const hit = db.prepare(`SELECT id, updated_at FROM ${table} WHERE uid = ?`).get(env.uid);
-      // Same last-write-wins rule the live branch uses. Without it, a station
-      // with a big unpushed backlog has recent local edits wiped by an older
-      // deletion it is only now catching up on.
-      if (hit && hit.updated_at && env.updated_at && String(hit.updated_at) >= String(env.updated_at)) { skipped++; return; }
+      // v1.15.0: the cloud never lets a deletion be undone except by a restore
+      // (an undelete), so a copy here that is newer only because of this
+      // laptop's own unsent change — or a merged record about to go back out —
+      // can never win there; keeping it only left this laptop holding a patient
+      // every other laptop had deleted, for good. The deletion wins, unless this
+      // laptop is restoring the record itself, or its newer copy came from
+      // another laptop through the cloud (which means the cloud took it after
+      // the deletion: a restore made elsewhere).
+      if (hit && hit.updated_at && env.updated_at && String(hit.updated_at) >= String(env.updated_at)) {
+        const at = String(hit.updated_at);
+        const own = !at.includes('@') || at.endsWith('@' + (getSetting('cloud_device_id') || '0'));
+        const full = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(hit.id);
+        const settled = sig(buildData(entity, full)) === full.synced_rev && full.content_rev !== '';
+        const restoring = !!db.prepare('SELECT 1 FROM undeletes WHERE uid = ?').get(env.uid);
+        if (restoring || (!own && settled)) { skipped++; return; }
+      }
       if (hit) {
         try { db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(hit.id); deleted++; }
         catch (e) {
@@ -3537,8 +3818,16 @@ function applyRemoteRows(remoteRows) {
       db.prepare('DELETE FROM tombstones WHERE uid = ?').run(env.uid);
     }
     if (!env.data) { skipped++; return; }
+    // v1.15.0: a record from a laptop that stamps its fields is merged field by
+    // field (FIELD_MERGE), so an older record can still carry a newer field. One
+    // without stamps — an older version of the app, or the online sign-up form —
+    // is applied whole, the newer record winning, as before.
+    const fieldwise = FIELD_MERGE.has(entity) && !!env.data._fs && typeof env.data._fs === 'object' && !Array.isArray(env.data._fs);
     const existing = db.prepare(`SELECT id, updated_at FROM ${table} WHERE uid = ?`).get(env.uid);
-    if (existing && existing.updated_at && env.updated_at && existing.updated_at >= env.updated_at) { skipped++; return; }
+    if (existing && existing.updated_at && env.updated_at) {
+      if (String(existing.updated_at) === String(env.updated_at)) { skipped++; return; } // the very version held here
+      if (!fieldwise && existing.updated_at > env.updated_at) { skipped++; return; }
+    }
     // Rebuild an ordered data object so the applied sig matches the origin's.
     const data = {};
     for (const col of SYNC_COLS[entity]) data[col] = env.data[col] === undefined ? null : env.data[col];
@@ -3560,10 +3849,11 @@ function applyRemoteRows(remoteRows) {
       // (same rule 'user' and 'staffdir' already use) and let last-write-wins
       // reconcile the contents.
       if (entity === 'report' && !existing) {
-        const dupe = db.prepare('SELECT id, updated_at FROM event_reports WHERE event_id = ?').get(parentId);
+        const dupe = db.prepare('SELECT id, uid, updated_at FROM event_reports WHERE event_id = ?').get(parentId);
         if (dupe) {
           if (dupe.updated_at && env.updated_at && String(dupe.updated_at) >= String(env.updated_at)) { skipped++; return; }
           db.prepare('UPDATE event_reports SET uid = ? WHERE id = ?').run(env.uid, dupe.id);
+          moveFieldState('event_reports', dupe.uid, env.uid);
           return applyOne(env);
         }
       }
@@ -3580,8 +3870,8 @@ function applyRemoteRows(remoteRows) {
       // that would otherwise skip this account forever. LWW then reconciles fields.
       if (!existing) {
         const uname = env.data && env.data.username;
-        const dupe = uname ? db.prepare('SELECT id FROM users WHERE username = ?').get(uname) : null;
-        if (dupe) { db.prepare('UPDATE users SET uid = ? WHERE id = ?').run(env.uid, dupe.id); return applyOne(env); }
+        const dupe = uname ? db.prepare('SELECT id, uid FROM users WHERE username = ?').get(uname) : null;
+        if (dupe) { db.prepare('UPDATE users SET uid = ? WHERE id = ?').run(env.uid, dupe.id); moveFieldState('users', dupe.uid, env.uid); return applyOne(env); }
       }
     }
     else if (entity === 'staffdir') {
@@ -3590,8 +3880,8 @@ function applyRemoteRows(remoteRows) {
       // the local row rather than colliding with UNIQUE(username) for ever.
       if (!existing) {
         const uname = env.data && env.data.username;
-        const dupe = uname ? db.prepare('SELECT id FROM staff_directory WHERE username = ?').get(uname) : null;
-        if (dupe) { db.prepare('UPDATE staff_directory SET uid = ? WHERE id = ?').run(env.uid, dupe.id); return applyOne(env); }
+        const dupe = uname ? db.prepare('SELECT id, uid FROM staff_directory WHERE username = ?').get(uname) : null;
+        if (dupe) { db.prepare('UPDATE staff_directory SET uid = ? WHERE id = ?').run(env.uid, dupe.id); moveFieldState('staff_directory', dupe.uid, env.uid); return applyOne(env); }
       }
     }
     else if (entity !== 'event') {
@@ -3601,8 +3891,31 @@ function applyRemoteRows(remoteRows) {
       // colliding INSERT (can't happen in the normal single-check-in flow, but
       // keeps a stray/duplicate from wedging the whole batch).
       if (!existing && (table === 'triage' || table === 'treatments')) {
-        const dupe = db.prepare(`SELECT id FROM ${table} WHERE patient_id = ?`).get(parentId);
-        if (dupe) { db.prepare(`UPDATE ${table} SET uid = ? WHERE id = ?`).run(env.uid, dupe.id); return applyOne(env); }
+        const dupe = db.prepare(`SELECT id, uid FROM ${table} WHERE patient_id = ?`).get(parentId);
+        if (dupe) { db.prepare(`UPDATE ${table} SET uid = ? WHERE id = ?`).run(env.uid, dupe.id); moveFieldState(table, dupe.uid, env.uid); return applyOne(env); }
+      }
+    }
+    // v1.15.0: merge with what is here, field by field.
+    let rowData = data, contentRev = rowSig, fsNew = null, changedHere = true, writeStamp = env.updated_at, stateAt = env.updated_at;
+    if (FIELD_MERGE.has(entity)) {
+      const inFs = expandFs(entity, fieldwise ? env.data._fs : null, env.updated_at);
+      fsNew = inFs;
+      if (existing && fieldwise) {
+        const localRow = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(existing.id);
+        const m = mergeFields(entity, table, localRow, data, inFs, env.updated_at);
+        fsNew = m.fs;
+        changedHere = m.changedHere;
+        // An older record merged in never moves this record's version back.
+        stateAt = m.base;
+        writeStamp = m.base;
+        if (!m.equalsIncoming) {
+          // This laptop holds a newer value of some field than the record that
+          // came in. The cloud holds the incoming record (synced_rev); the
+          // merged one goes back out, stamped past both (an empty content_rev
+          // makes the next collection stamp it).
+          rowData = m.data;
+          contentRev = '';
+        }
       }
     }
     const cols = [...SYNC_COLS[entity]];
@@ -3613,16 +3926,16 @@ function applyRemoteRows(remoteRows) {
     // no vitals and no route: present on one station, blank on another.
     // rowSig is deliberately computed from `data` above, NOT from these values,
     // so the content hash still matches the origin's and the row stays clean.
-    const vals = cols.map((c) => fillColumn(table, c, data[c]));
+    const vals = cols.map((c) => fillColumn(table, c, rowData[c]));
     const extraCols = ['uid', 'updated_at', 'synced_rev', 'content_rev'];
-    const extraVals = [env.uid, env.updated_at, rowSig, rowSig];
+    const extraVals = [env.uid, env.updated_at, rowSig, contentRev];
     if (parentCol) { extraCols.push(parentCol); extraVals.push(parentId); }
     if (existing) {
       // Include the parent FK (event_id / patient_id) in the UPDATE so a row that
       // was re-parented on another device (e.g. moved to the shared clinic event)
       // actually moves here too — not just on first INSERT.
       const upCols = [...cols, 'updated_at', 'synced_rev', 'content_rev'];
-      const upVals = [...vals, env.updated_at, rowSig, rowSig];
+      const upVals = [...vals, writeStamp, rowSig, contentRev];
       if (parentCol) { upCols.push(parentCol); upVals.push(parentId); }
       const setSql = upCols.map((c) => `${c} = ?`).join(', ');
       db.prepare(`UPDATE ${table} SET ${setSql} WHERE id = ?`).run(...upVals, existing.id);
@@ -3631,6 +3944,10 @@ function applyRemoteRows(remoteRows) {
       const ph = allCols.map(() => '?').join(', ');
       db.prepare(`INSERT INTO ${table} (${allCols.join(', ')}) VALUES (${ph})`).run(...vals, ...extraVals);
     }
+    if (fsNew) setFieldState(table, env.uid, groupHashes(entity, rowData), fsNew, stateAt, sig(rowData));
+    // Nothing new reached this laptop (every incoming field was older): not an
+    // arrival, though the merged record still goes back out.
+    if (!changedHere) { skipped++; return; }
     if (parentCol === 'event_id' && entity !== 'user') arrivedIn = parentId;
     else if (parentCol === 'patient_id') {
       const p = db.prepare('SELECT event_id FROM patients WHERE id = ?').get(parentId);
@@ -3652,6 +3969,7 @@ function applyRemoteRows(remoteRows) {
     try { applyCounted(env); }
     catch (e) { skipped++; }
   }
+  persistStamp();
   // If any event synced in, re-resolve the clinic's active event so a "Set active"
   // performed on another laptop takes effect here too (highest selected_at wins).
   if (list.some((e) => e.entity === 'event')) resolveActiveEvent();
