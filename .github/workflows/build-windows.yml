@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       email_to:
-        description: 'Test the new-version email: send it to this address only. Leave empty for a normal build.'
+        description: 'Test the new-version email: type me to send it only to the Gmail account it is sent from (or type an address). Leave empty for a normal build.'
         required: false
         default: ''
 
@@ -303,6 +303,8 @@ jobs:
           version=$(node -p "require('./package.json').version")
           tag="v${version}-build.${BUILD}"
           to="${TEST_TO:-$RELEASE_EMAIL_TO}"
+          # "me": the sending account itself. Being a secret, it stays masked in this public log.
+          if [ "$(echo "$TEST_TO" | tr '[:upper:]' '[:lower:]')" = "me" ]; then to="$MAIL_USERNAME"; fi
           if [ -z "$TEST_TO" ]; then
             # Only the first published build of a version number is news.
             earlier=$(gh api "repos/${REPO}/releases?per_page=100" --paginate \
