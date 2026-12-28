@@ -291,7 +291,8 @@ jobs:
           MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
           MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
           MAIL_SERVER: ${{ secrets.MAIL_SERVER }}
-          TEST_TO: ${{ github.event.inputs.email_to }}
+          # A push whose commit message says [email test] sends a test to "me" too.
+          TEST_TO: ${{ github.event.inputs.email_to || (contains(github.event.head_commit.message, '[email test]') && 'me' || '') }}
           BUILD: ${{ github.run_number }}
           REPO: ${{ github.repository }}
         run: |
