@@ -273,6 +273,9 @@ jobs:
   # from) and MAIL_PASSWORD (a Gmail app password for it). A third, MAIL_SERVER,
   # is optional for a mail service other than Gmail (SMTP over SSL, port 465).
   # Without them this job leaves a note on the run and does nothing.
+  # To test: run the workflow by hand with email_to "me", or push a commit
+  # whose message says [email test]. Either sends one copy to the sending
+  # Gmail account only, never to Randy.
   email:
     needs: build
     runs-on: ubuntu-latest
