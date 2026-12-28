@@ -7,6 +7,11 @@ on:
     paths-ignore:
       - '**.md'
   workflow_dispatch:
+    inputs:
+      email_to:
+        description: 'Test the new-version email: send it to this address only. Leave empty for a normal build.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -261,3 +266,60 @@ jobs:
           echo "$json" | grep -q '"draft": *false' || { echo "::error::release is still a draft"; exit 1; }
           echo "both installers present and the release is published"
 
+  # Emails Randy when a NEW version is published: the first build of each
+  # version number. A rebuild of the same version changes nothing on the
+  # laptops (they only update to a higher version), so it sends nothing.
+  # Uses two repository secrets: MAIL_USERNAME (the Gmail address it is sent
+  # from) and MAIL_PASSWORD (a Gmail app password for it). A third, MAIL_SERVER,
+  # is optional for a mail service other than Gmail (SMTP over SSL, port 465).
+  # Without them this job leaves a note on the run and does nothing.
+  email:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_EMAIL_TO: randym@hfdg.com
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Email about the new version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_SERVER: ${{ secrets.MAIL_SERVER }}
+          TEST_TO: ${{ github.event.inputs.email_to }}
+          BUILD: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MAIL_USERNAME" ] || [ -z "$MAIL_PASSWORD" ]; then
+            echo "::notice::No email sent. To turn on the new-version email, add the MAIL_USERNAME and MAIL_PASSWORD repository secrets."
+            exit 0
+          fi
+          version=$(node -p "require('./package.json').version")
+          tag="v${version}-build.${BUILD}"
+          to="${TEST_TO:-$RELEASE_EMAIL_TO}"
+          if [ -z "$TEST_TO" ]; then
+            # Only the first published build of a version number is news.
+            earlier=$(gh api "repos/${REPO}/releases?per_page=100" --paginate \
+              --jq ".[] | select(.draft == false) | .tag_name | select(startswith(\"v${version}-build.\")) | ltrimstr(\"v${version}-build.\")" \
+              | awk -v b="$BUILD" '$1 ~ /^[0-9]+$/ && $1 + 0 < b + 0' | wc -l)
+            if [ "$earlier" -gt 0 ]; then
+              echo "v${version} was already published by an earlier build, so there is no new version to announce."
+              exit 0
+            fi
+          fi
+          gh api "repos/${REPO}/releases/tags/${tag}" --jq .body > notes.md
+          NOTES_FILE=notes.md VERSION="$version" BUILD="$BUILD" TAG="$tag" REPO="$REPO" \
+            MAIL_FROM="$MAIL_USERNAME" MAIL_TO="$to" OUT_FILE=mail.eml node scripts/release-email.mjs
+          server="${MAIL_SERVER:-smtp.gmail.com}"
+          pass="$MAIL_PASSWORD"
+          if [ "$server" = "smtp.gmail.com" ]; then pass="${pass// /}"; fi   # Gmail shows app passwords with spaces
+          curl --silent --show-error --ssl-reqd --url "smtps://${server}:465" \
+            --user "${MAIL_USERNAME}:${pass}" \
+            --mail-from "$MAIL_USERNAME" --mail-rcpt "$to" --upload-file mail.eml
+          echo "Sent the v${version} email to ${to}."
