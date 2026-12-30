@@ -57,16 +57,20 @@ jobs:
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.15.0-build.${{ github.run_number }}
-          name: Caring Hands v1.15.0 (build ${{ github.run_number }})
+          tag_name: v1.15.1-build.${{ github.run_number }}
+          name: Caring Hands v1.15.1 (build ${{ github.run_number }})
           prerelease: false
           make_latest: true
           body: |
-            ## Caring Hands Worldwide — Practice Management Software (v1.15.0)
+            ## Caring Hands Worldwide — Practice Management Software (v1.15.1)
 
             Offline-first dental clinic app for Windows. **Download the installer once — it auto-updates from here on.**
 
-            **New in v1.15.0 — patients no longer go missing between stations** *(no clinic-server paste is needed for this fix)*
+            **New in v1.15.1 — a fix to the Management screen** *(no clinic-server paste is needed)*
+
+            - **Fixed: stray "null" text on the Management screen's Cloud connection card.** Whenever nothing was wrong — which is most of the time — the card read "pushed 0 · pulled 0 · applied 0 nullnullnull…". It now shows the counts and only the warnings that apply.
+
+            **From v1.15.0 — patients no longer go missing between stations** *(no clinic-server paste is needed for this fix)*
 
             - **Fixed: a patient sent on from vitals could fail to appear on the dentist's or hygienist's screen, and a finished visit could fail to reach check-out** — while the laptop that sent them still showed them as sent. Reported from the Eugene clinic: about 20 of 170 patients. Two causes, both fixed:
               - **A laptop whose clock was wrong.** Every change is stamped with when it was made, and the newest wins. A change made after a laptop whose clock ran fast had touched the patient — or on a laptop whose clock ran slow — was stamped *older* than the record it changed, so the cloud kept the old record and the other laptops never saw the change. Every change is now stamped past the version of the record it changes — and a deletion past what it deletes, a "Set active" past every earlier choice — so a change is always newer than what it changes, whatever any laptop's clock says.
@@ -204,8 +208,8 @@ jobs:
             Every release from v1.0.2 to v1.8.0 — pre-registration, cloud sync, real signatures, the back-end audit, the interface redone and the rest — is listed with its full notes at
             https://github.com/oofski/Caring-Hands/releases
 
-            - **Caring-Hands-Setup-1.15.0.exe** — installer (recommended; required for auto-update).
-            - **Caring-Hands-Portable-1.15.0.exe** — portable (no auto-update).
+            - **Caring-Hands-Setup-1.15.1.exe** — installer (recommended; required for auto-update).
+            - **Caring-Hands-Portable-1.15.1.exe** — portable (no auto-update).
 
             First sign-in: `admin / admin` — then create your staff accounts. All clinical data stays on the device unless you enable Cloud Sync.
           files: |
@@ -229,7 +233,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="v1.15.0-build.${{ github.run_number }}"
+          tag="v1.15.1-build.${{ github.run_number }}"
           for attempt in 1 2 3; do
             missing=0
             for f in release/*.exe release/latest.yml release/*.blockmap; do
@@ -255,7 +259,7 @@ jobs:
       - name: Verify both installers are on the release
         shell: bash
         run: |
-          tag="v1.15.0-build.${{ github.run_number }}"
+          tag="v1.15.1-build.${{ github.run_number }}"
           api="https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag"
           json=$(curl -sS -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "$api")
           names=$(echo "$json" | grep -o '"name": *"[^"]*\.exe"' || true)
