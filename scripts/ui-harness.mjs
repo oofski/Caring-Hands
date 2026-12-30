@@ -4510,6 +4510,7 @@ async function main() {
     log(/Desk <i>2<\/i>: 5 x-ray\(s\) still to send/.test(ct) && !(card && card.querySelector('i')),
       'v1.14.0: ...and names the other station still sending, as text');
     log(!/Clinic server out of date/.test(ct), 'v1.15.0: on the new clinic server, no "out of date" warning');
+    log(!/null/.test(ct), 'Management: a warning that does not apply leaves nothing behind (the card used to print "null" for each one)', ct.slice(0, 200));
     mg.remove();
 
     // g. v1.15.0: the clinic cloud is still the old server — say so, where an
